@@ -145,7 +145,7 @@ The whole invite is checked before anything is written, so a refused invite crea
 GET    /groups                          the groups you belong to (the admin: all)
 POST   /groups                          {"id", "name", "description"}; you become its owner
 GET    /groups/{id}                     purpose, working doc, members with roles, your_role
-PATCH  /groups/{id}                     an owner sets name, description, working doc ({"doc_id"})
+PATCH  /groups/{id}                     an owner sets name, description, working doc ({"doc_id"}), archived
 POST   /groups/{id}/members             {"user_id", "role"}: an owner adds a member
 PATCH  /groups/{id}/members/{user_id}   an owner changes a role
 DELETE /groups/{id}/members/{user_id}   an owner removes a member
@@ -154,6 +154,8 @@ DELETE /groups/{id}/devices/{device}    remove a device (owner)
 POST   /groups/{id}/services            add a service you manage (editor or owner)
 DELETE /groups/{id}/services/{service}  remove a service (owner)
 ```
+
+**Archiving a finished group (#1182).** An owner sends `PATCH /groups/{id} {"archived": true}` once a group's work is finished, such as an isolated eval attempt. The group then leaves `GET /groups` (and with it the console's navigation) and its records leave the default ticket, task, doc, project, search, feed and view lists. Access is unchanged: every record still reads by id, `?group_scope=<id>` (or `?project=` for tasks) lists them, `?include_archived=true` brings them back into any of those lists, and a search for `#N` finds them. Archiving answers `409` while the group holds devices or services, while any ticket or task in it is open, and for `core` and `samcloud-contributors`. `{"archived": false}` restores it. Draining provider work and settling leases is the eval harness's job before it archives; the plane does not tie leases to groups.
 
 - **Any person or agent makes a group.** A device or service token cannot. A group id is letters, digits, `-` or `_`, up to 48 characters.
 - **Roles are `viewer < editor < owner`.** A row that says `admin` reads as `owner`. Nobody but the admin grants a role above their own.

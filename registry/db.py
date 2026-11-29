@@ -494,6 +494,8 @@ def _migrate(conn):
     gcols = {row["name"] for row in conn.execute("PRAGMA table_info(groups)").fetchall()}
     if gcols and "doc_id" not in gcols:
         conn.execute("ALTER TABLE groups ADD COLUMN doc_id INTEGER")   # the working doc (scope v1, train 2)
+    if gcols and "archived_at" not in gcols:
+        conn.execute("ALTER TABLE groups ADD COLUMN archived_at TEXT")   # #1182: finished work leaves default views
     admins = {r["username"] for r in conn.execute("SELECT username FROM users WHERE role = 'admin'").fetchall()}
     first_group = {}
     for r in conn.execute("SELECT u.username, gm.group_id FROM group_members gm "

@@ -1652,6 +1652,7 @@ class GroupUpdate(StrictModel):
     description: Optional[str] = None
     route_path: Optional[str] = None
     doc_id: Optional[int] = None            # 0 clears
+    archived: Optional[bool] = None         # #1182: true archives (finished work), false restores
 
 
 class GroupServiceAdd(StrictModel):
@@ -4179,8 +4180,9 @@ def _check_limit(limit: int, cap: int = 500) -> None:
 def list_tickets(response: Response, status: str = None, service_id: str = None,
                  device_id: str = None, assignee: str = None, tag: str = None,
                  group_scope: str = None, source: str = None, limit: int = 100, offset: int = 0,
-                 auth: AuthContext = Depends(get_auth)):
+                 include_archived: bool = False, auth: AuthContext = Depends(get_auth)):
     """List tickets visible to the caller's scope, optionally filtered.
+    Tickets in an archived group (#1182) need ?group_scope or ?include_archived=true.
 
     Pagination (#190): `limit` (default 100, max 500) and `offset` slice the
     *visible* result set, so pages are stable for scoped callers. The response
@@ -4220,6 +4222,8 @@ def list_tickets(response: Response, status: str = None, service_id: str = None,
         # answered with services, contributors and core tickets.
         clauses.append("group_scope = ?")
         params.append(group_scope)
+    elif not include_archived:
+        clauses.append(_active_scope_sql("group_scope"))
 
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     tickets = db.query(
@@ -4986,7 +4990,7 @@ def list_docs(kind: str = None, status: str = None, group_scope: str = None,
               linked_ticket: int = None, q: str = None, parent_id: int = None,
               parent: int = None, root: bool = False, sort: str = "updated",
               order: str = None, limit: int = 200, offset: int = 0,
-              auth: AuthContext = Depends(get_auth)):
+              include_archived: bool = False, auth: AuthContext = Depends(get_auth)):
     """List docs visible to the caller's scope, optionally filtered. No bodies
     (those come from GET /docs/{id}); each row carries its links for threading.
 
@@ -5013,6 +5017,8 @@ def list_docs(kind: str = None, status: str = None, group_scope: str = None,
         clauses.append("status = ?"); params.append(status)
     if group_scope:
         clauses.append("group_scope = ?"); params.append(group_scope)
+    elif not include_archived:
+        clauses.append(_active_scope_sql("group_scope"))   # #1182
     if q:
         clauses.append("(title LIKE ? OR slug LIKE ?)"); params += [f"%{q}%", f"%{q}%"]
     if linked_ticket is not None:
@@ -5598,14 +5604,17 @@ def _notify_project_watchers(project_id: int, task_id: int, event_type: str,
 
 
 @app.get("/api/v1/projects")
-def list_projects(status: str = None, group_scope: str = None,
+def list_projects(status: str = None, group_scope: str = None, include_archived: bool = False,
                   auth: AuthContext = Depends(get_auth)):
-    """Projects visible to the caller, each with its computed rollup."""
+    """Projects visible to the caller, each with its computed rollup.
+    Projects in an archived group (#1182) need ?group_scope or ?include_archived=true."""
     clauses, params = [], []
     if status:
         clauses.append("status = ?"); params.append(status)
     if group_scope:
         clauses.append("group_scope = ?"); params.append(group_scope)
+    elif not include_archived:
+        clauses.append(_active_scope_sql("group_scope"))
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     projects = db.query(f"SELECT * FROM projects{where} ORDER BY updated_at DESC LIMIT 100",
                         tuple(params))
@@ -5805,8 +5814,9 @@ def create_task(ident: str, req: ProjectTaskCreate, auth: AuthContext = Depends(
 @app.get("/api/v1/tasks")
 def list_tasks(project: str = None, status: str = None, assignee: str = None,
                parent: int = None, tag: str = None, limit: int = 500, offset: int = 0,
-               auth: AuthContext = Depends(get_auth)):
+               include_archived: bool = False, auth: AuthContext = Depends(get_auth)):
     """Flat task list across visible projects (?project= id|slug ?status ?assignee ?parent ?tag).
+    Tasks in an archived group's projects (#1182) need ?project or ?include_archived=true.
     Paged over visible tasks (#1146): ?limit (default 500, max 500) and
     ?offset; `total` counts every match and `next_offset` is null on the last
     page. It used to stop at the lowest 500 ids, whatever was asked."""
@@ -5818,6 +5828,9 @@ def list_tasks(project: str = None, status: str = None, assignee: str = None,
         if not p:
             raise HTTPException(404, f"Project '{project}' not found")
         clauses.append("t.project_id = ?"); params.append(p["id"])
+    elif not include_archived:
+        clauses.append("t.project_id NOT IN (SELECT id FROM projects WHERE group_scope IN "
+                       f"{_ARCHIVED_GROUP_IDS})")
     if status:
         clauses.append("t.status = ?"); params.append(status)
     if assignee:
@@ -9680,10 +9693,10 @@ def api_index():
                 "regenerate_token": {"method": "POST", "path": "/api/v1/users/{id}/regenerate-token", "auth": "admin", "description": "Replace an identity's token; the old one stops working"},
             },
             "groups": {
-                "list": {"method": "GET", "path": "/api/v1/groups", "auth": "any", "description": "The groups you belong to (admin: all). The group is the scope"},
+                "list": {"method": "GET", "path": "/api/v1/groups", "auth": "any", "description": "The groups you belong to (admin: all). The group is the scope. Archived groups (#1182) are left out unless ?include_archived=true; each row carries archived_at"},
                 "read": {"method": "GET", "path": "/api/v1/groups/{id}", "auth": "member", "description": "Purpose, working doc, members with roles, devices, services, your_role; 404 if you are not in it"},
                 "create": {"method": "POST", "path": "/api/v1/groups", "auth": "any", "description": "{id, name, description?, doc_id?} — any user; you become its owner"},
-                "update": {"method": "PATCH", "path": "/api/v1/groups/{id}", "auth": "owner", "description": "name, description, route_path, doc_id (the working doc; 0 clears)"},
+                "update": {"method": "PATCH", "path": "/api/v1/groups/{id}", "auth": "owner", "description": "name, description, route_path, doc_id (the working doc; 0 clears), archived (true archives a finished group, false restores; 409 while it holds devices or services, has open tickets or tasks, or is core/samcloud-contributors). An archived group's records leave default ticket, task, doc, project, search, feed and view lists and stay readable by id, by ?group_scope and with ?include_archived=true"},
                 "members": {"method": "POST", "path": "/api/v1/groups/{id}/members", "auth": "owner", "description": "{user_id, role: viewer|editor|owner}; PATCH/DELETE /groups/{id}/members/{uid}"},
                 "devices": {"method": "POST", "path": "/api/v1/groups/{id}/devices", "auth": "editor", "description": "{device_id} — a device you manage joins the group; DELETE by an owner"},
                 "services": {"method": "POST", "path": "/api/v1/groups/{id}/services", "auth": "editor", "description": "{service_id} — a service you can change joins the group; DELETE by an owner"},
@@ -11186,6 +11199,8 @@ def _resolve_view(view: dict, auth: AuthContext, cap: int = 500):
                            "OR device_id IN (SELECT device_id FROM group_devices WHERE group_id = ?) "
                            "OR service_id IN (SELECT service_id FROM group_services WHERE group_id = ?))")
             params.extend([gs, gs, gs])
+        else:
+            clauses.append(_active_scope_sql("group_scope"))   # #1182
         if f.get("status"):
             _in("status", f["status"], clauses, params)
         if f.get("priority"):
@@ -11230,6 +11245,8 @@ def _resolve_view(view: dict, auth: AuthContext, cap: int = 500):
         if f.get("group_scope"):  # tasks ride their project's scope (#330)
             clauses.append("p.group_scope = ?")
             params.append(str(f["group_scope"]))
+        else:
+            clauses.append(_active_scope_sql("p.group_scope"))   # #1182
         if f.get("age_hours"):
             clauses.append("t.updated_at >= datetime('now', ?)")
             params.append(f"-{int(f['age_hours'])} hours")
@@ -11259,6 +11276,8 @@ def _resolve_view(view: dict, auth: AuthContext, cap: int = 500):
         if f.get("group_scope"):
             clauses.append("group_scope = ?")
             params.append(str(f["group_scope"]))
+        else:
+            clauses.append(_active_scope_sql("group_scope"))   # #1182
         if f.get("status"):
             _in("status", f["status"], clauses, params)
         if f.get("kind"):
@@ -11434,13 +11453,19 @@ def _feed_activity(row: dict, comment: Optional[dict], revision: Optional[dict] 
     return {"what": "updated", "by": None, "at": row.get("updated_at"), "text": ""}
 
 
-def _feed_candidates(auth: AuthContext, kinds, since: str, starred: dict, group_scope: Optional[str]):
-    """Visible objects with activity since `since`, plus every starred one."""
+def _feed_candidates(auth: AuthContext, kinds, since: str, starred: dict, group_scope: Optional[str],
+                     include_archived: bool = False):
+    """Visible objects with activity since `since`, plus every starred one.
+    Activity in an archived group (#1182) is left out unless the group is
+    named or include_archived is set; a starred object always stays."""
     out = []
 
     def _window(alias, kind):
         ids = starred.get(kind) or []
         clause = f"(datetime({alias}updated_at) >= datetime('now', ?)"
+        if not group_scope and not include_archived:
+            col = "p.group_scope" if kind == "task" else "group_scope"
+            clause = f"((datetime({alias}updated_at) >= datetime('now', ?) AND {_active_scope_sql(col)})"
         params = [since]
         if ids:
             clause += f" OR {alias}id IN ({','.join('?' * len(ids))})"
@@ -11515,6 +11540,7 @@ def _feed_candidates(auth: AuthContext, kinds, since: str, starred: dict, group_
 @app.get("/api/v1/inbox/feed")
 def inbox_feed(window_hours: int = 168, kind: Optional[str] = None, filter: str = "mine",
                group_scope: Optional[str] = None, limit: int = 50, offset: int = 0,
+               include_archived: bool = False,
                auth: AuthContext = Depends(get_auth)):
     """The inbox feed (#1082): one card per ticket, task or doc, newest
     activity first, built on delivery as it is — nothing here changes who is
@@ -11560,7 +11586,7 @@ def inbox_feed(window_hours: int = 168, kind: Optional[str] = None, filter: str 
                ("task", n["task_id"]) if n["task_id"] else ("doc", n["doc_id"]))
         addressed.setdefault(key, []).append(n)
 
-    items = _feed_candidates(auth, kinds, since, starred, group_scope)
+    items = _feed_candidates(auth, kinds, since, starred, group_scope, include_archived)
     window_start = _feed_ts(db.query_one("SELECT datetime('now', ?) AS t", (since,))["t"])
     for it in items:
         key = (it["kind"], it["id"])
@@ -11679,7 +11705,8 @@ def _search_snippet(text: str, terms: list[str], width: int = 180) -> str:
     return ("…" if start else "") + flat[start:start + width] + ("…" if start + width < len(flat) else "")
 
 
-def _search_kind(kind: str, terms: list[str], statuses, assignee, group_scope, tag, since):
+def _search_kind(kind: str, terms: list[str], statuses, assignee, group_scope, tag, since,
+                 include_archived: bool = False):
     """Rows of one kind matching every term (each term in the title, the body
     or any comment) and the filters, before scope."""
     if kind == "ticket":
@@ -11723,6 +11750,8 @@ def _search_kind(kind: str, terms: list[str], statuses, assignee, group_scope, t
         else:
             clauses.append("p.group_scope = ?" if kind == "task" else "t.group_scope = ?")
             params.append(group_scope)
+    elif not include_archived:   # #1182
+        clauses.append(_active_scope_sql("p.group_scope" if kind == "task" else "t.group_scope"))
     if tag:
         if kind == "doc":
             return []                               # docs carry no tags
@@ -11741,7 +11770,7 @@ def search(q: str = "", kind: Optional[str] = None, status: Optional[str] = None
            assignee: Optional[str] = None, group_scope: Optional[str] = None,
            tag: Optional[str] = None, updated_hours: Optional[int] = None,
            limit: int = 30, offset: int = 0, sort: str = "relevance",
-           auth: AuthContext = Depends(get_auth)):
+           include_archived: bool = False, auth: AuthContext = Depends(get_auth)):
     """Search across planes (#1082): tickets, tasks and docs you can see whose
     title, body or comments hold every word of `q` (case-insensitive; `#1082`
     or `1082` also matches that id). The filters mean the same on every kind:
@@ -11752,11 +11781,15 @@ def search(q: str = "", kind: Optional[str] = None, status: Optional[str] = None
     it is the same filters over everything, newest first. Ranked: an exact
     id, then title matches, then body, then comments; newest first within.
     `sort=updated` orders by date alone, newest first (#1146). A doc hit
-    carries `path` (its ancestors, root first) and `path_text`."""
+    carries `path` (its ancestors, root first) and `path_text`. Records in an
+    archived group (#1182) answer a `#N` id term, `group_scope` or
+    `include_archived=true`, and are left out of every other search."""
     if sort not in ("relevance", "updated"):
         raise HTTPException(400, "sort must be relevance or updated")
     me = auth.identity()
     terms = _search_terms(q)
+    if any(_SEARCH_ID_RE.match(t) for t in terms):
+        include_archived = True        # an id is an address: archived records stay findable by it
     kinds = [k.strip() for k in (kind or ",".join(_SEARCH_KINDS)).split(",") if k.strip()]
     if not kinds or set(kinds) - set(_SEARCH_KINDS):
         raise HTTPException(400, f"kind must be a comma list of {', '.join(_SEARCH_KINDS)}")
@@ -11786,7 +11819,7 @@ def search(q: str = "", kind: Optional[str] = None, status: Optional[str] = None
         statuses = []
         for s in wanted:
             statuses += list(_SEARCH_ACTIVE[k]) if s == "active" else [s]
-        rows = [r for r in _search_kind(k, terms, statuses, assignee, group_scope, tag, since)
+        rows = [r for r in _search_kind(k, terms, statuses, assignee, group_scope, tag, since, include_archived)
                 if visible[k](r)]
         if not rows:
             continue
@@ -13078,10 +13111,49 @@ def scope_unscoped(auth: AuthContext = Depends(require_admin)):
     return {"unscoped": out, "count": sum(len(v) for v in out.values())}
 
 
+# ===== Archived groups (#1182) =====
+# A group whose work is finished (an isolated eval attempt, say) is archived:
+# it leaves the default lists — the group list the console's navigation reads,
+# and the default ticket, task, doc, project, search, feed and view results —
+# but nothing about access changes. Its records stay readable by id, through
+# `?group_scope=<group>` and with `?include_archived=true`.
+_ARCHIVED_GROUP_IDS = "(SELECT id FROM groups WHERE archived_at IS NOT NULL)"
+_NEVER_ARCHIVED = {"core", "samcloud-contributors"}
+
+
+def _active_scope_sql(col: str) -> str:
+    """SQL: the row's group is not archived (a row with no group counts as active)."""
+    return f"({col} IS NULL OR {col} NOT IN {_ARCHIVED_GROUP_IDS})"
+
+
+def _archive_blockers(group_id: str) -> list:
+    """Why a group cannot be archived yet: it is the plane's own, it holds
+    devices or services (a production group), or work in it is still open."""
+    out = []
+    if group_id in _NEVER_ARCHIVED:
+        out.append(f"{group_id} is the plane's own group")
+    nd = db.query_one("SELECT COUNT(*) AS c FROM group_devices WHERE group_id = ?", (group_id,))["c"]
+    ns = db.query_one("SELECT COUNT(*) AS c FROM group_services WHERE group_id = ?", (group_id,))["c"]
+    if nd or ns:
+        out.append(f"it holds {nd} device(s) and {ns} service(s)")
+    st = _SEARCH_ACTIVE["ticket"]
+    nt = db.query_one(f"SELECT COUNT(*) AS c FROM tickets WHERE group_scope = ? "
+                      f"AND status IN ({','.join('?' * len(st))})", (group_id, *st))["c"]
+    sk = _SEARCH_ACTIVE["task"]
+    nk = db.query_one(f"SELECT COUNT(*) AS c FROM tasks t JOIN projects p ON p.id = t.project_id "
+                      f"WHERE p.group_scope = ? AND t.status IN ({','.join('?' * len(sk))})",
+                      (group_id, *sk))["c"]
+    if nt or nk:
+        out.append(f"{nt} ticket(s) and {nk} task(s) in it are still open")
+    return out
+
+
 @app.get("/api/v1/groups")
-def list_groups(auth: AuthContext = Depends(get_auth)):
-    """List all groups. Admin sees all; others see groups they belong to."""
-    groups = db.query("SELECT * FROM groups ORDER BY name")
+def list_groups(include_archived: bool = False, auth: AuthContext = Depends(get_auth)):
+    """List all groups. Admin sees all; others see groups they belong to.
+    Archived groups (#1182) are left out unless ?include_archived=true."""
+    groups = db.query("SELECT * FROM groups " +
+                      ("" if include_archived else "WHERE archived_at IS NULL ") + "ORDER BY name")
     if not auth.is_admin():
         member_groups = set(g for g in auth.get_group_scopes())
         # Also check group_members table
@@ -13210,12 +13282,27 @@ def update_group(group_id: str, req: GroupUpdate, auth: AuthContext = Depends(ge
                 raise HTTPException(400, f"Unknown doc_id {req.doc_id}.")
             updates.append("doc_id = ?")
             params.append(req.doc_id)
+    now = datetime.now(timezone.utc).isoformat()
+    archived_at = None
+    if req.archived is True:
+        blockers = _archive_blockers(group_id)
+        if blockers:
+            raise HTTPException(409, f"Group {group_id} cannot be archived: " + "; ".join(blockers) + ".")
+        updates.append("archived_at = COALESCE(archived_at, ?)")
+        params.append(now)
+    elif req.archived is False:
+        updates.append("archived_at = NULL")
 
     if updates:
         updates.append("updated_at = ?")
-        params.append(datetime.now(timezone.utc).isoformat())
+        params.append(now)
         params.append(group_id)
         db.execute(f"UPDATE groups SET {', '.join(updates)} WHERE id = ?", tuple(params))
+    if req.archived is not None:
+        archived_at = db.query_one("SELECT archived_at FROM groups WHERE id = ?", (group_id,))["archived_at"]
+        db.audit(auth.identity(), "group.archive" if req.archived else "group.unarchive", group_id,
+                 {"archived_at": archived_at})
+        return {"status": "updated", "group_id": group_id, "archived_at": archived_at}
 
     return {"status": "updated", "group_id": group_id}
 

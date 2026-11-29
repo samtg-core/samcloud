@@ -174,10 +174,10 @@ Some actions: `device.register`, `device.activated`, `device.deleted`, `service.
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| GET | `/api/v1/groups` | any | The groups you belong to (admin: all) |
+| GET | `/api/v1/groups` | any | The groups you belong to (admin: all). Archived groups are left out unless `?include_archived=true` |
 | POST | `/api/v1/groups` | any | `{id, name, description?, doc_id?}`; you become its owner |
 | GET | `/api/v1/groups/{group_id}` | viewer | Purpose, working doc, members with roles, devices, services, `your_role`; `404` if you're not in it |
-| PATCH | `/api/v1/groups/{group_id}` | owner | `name`, `description`, `route_path`, `doc_id` (the working doc; `0` clears) |
+| PATCH | `/api/v1/groups/{group_id}` | owner | `name`, `description`, `route_path`, `doc_id` (the working doc; `0` clears), `archived` (`true` archives a finished group, `409` while it holds devices or services or has open work; `false` restores) |
 | GET | `/api/v1/groups/{group_id}/status` | viewer | Status filtered to the group's services |
 | POST | `/api/v1/groups/{group_id}/members` | owner | `{user_id, role}`, role `viewer`, `editor` or `owner` |
 | PATCH | `/api/v1/groups/{group_id}/members/{user_id}` | owner | Change a member's role |
