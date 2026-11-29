@@ -2,6 +2,13 @@
 
 What each release changed.
 
+## 2026-11-30 — Archive a finished group
+
+- **`PATCH /groups/{id} {"archived": true}`** (owner or admin) sets the group's new `archived_at`. `{"archived": false}` clears it. It answers `409`, naming the reason, while the group holds devices or services, while a ticket or task in it is open, and for `core` and `samcloud-contributors`. Each change is audited as `group.archive` or `group.unarchive` (ticket 1182).
+- **Archived groups leave the default views.** `GET /groups` leaves them out, and with it the console's navigation. Their records leave the default `GET /tickets`, `/tasks`, `/docs`, `/projects`, `/search`, `/inbox/feed` and saved-view results. Before this, all 100 rows of the default `GET /projects` were eval workspaces. Starred feed items stay.
+- **Access is unchanged.** Records read by id as before. `?group_scope=<id>`, `?project=` for tasks, a view filtered to the group, a `#N` search, or `?include_archived=true` list them.
+- Schema: `groups.archived_at TEXT`, added in place on a live database. Test: `registry/test_group_archive.py`.
+
 ## 2026-11-26 — The reference services for the service standard
 
 - **`examples/echo-services/`:** two small services that meet doc 793, for copying and for testing, not for real work. `echo_job.py` is a `compute-job`. It checks the caller's bearer on every call but its guide and `/health`, and checks the grant with `POST /grants/check` before queueing, refusing one someone else made. It leases 64 MB as its own service id and waits `wait_s`. Then it writes `echo.json`, uploads it on the caller's grant before `done`, and releases the lease in a `finally`: through a 5xx for up to 5 minutes, counted gone only on a 2xx or the plane's own 404 for that lease. It has the `sc-job` shape, and refuses `{}` with a 422 and a JSON `error`. The poll shows the lease id and `lease_released`. **It can't be used to spend the plane:** one worker runs the jobs in order, so the plane sees one lease and one `GET /leases/{id}/wait` from it at a time, a failed wait backs off, and at most 4 jobs wait or run at once, 2 per caller (`429` with `Retry-After` beyond). On SIGTERM it releases its lease before it exits. `echo_api.py` is `no-compute`: `POST /echo` answers with the body. Neither reflects a credential: no header comes back, and the `grant` field and any `sc_grant_…` secret, in a value, a key or a refused field's name, are stripped from what's echoed or written. Each has a caller's guide served at `/service-docs`.

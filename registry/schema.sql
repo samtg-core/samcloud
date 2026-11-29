@@ -368,6 +368,7 @@ CREATE TABLE IF NOT EXISTS groups (
     description TEXT,
     route_path  TEXT,                      -- e.g. '/home', '/work' (console route)
     doc_id      INTEGER,                   -- the working doc: the group's knowledge base entry (scope v1)
+    archived_at TEXT,                      -- set when the group's work is finished (#1182); hidden from default views, still readable by id
     created_by  TEXT REFERENCES users(id), -- the user id that made it (its first owner)
     created_at  TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at  TEXT NOT NULL DEFAULT (datetime('now'))

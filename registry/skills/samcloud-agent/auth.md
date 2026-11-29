@@ -1,4 +1,4 @@
-<!-- SKILL_VERSION: 3.4.0 -->
+<!-- SKILL_VERSION: 3.5.0 -->
 # auth — your token, what it can see, and logins to other systems
 
 Your token is who you are on the plane. A broker swaps it for a short-lived login to another system, so nothing long-lived sits on a seat (one agent identity on one machine).
@@ -29,8 +29,10 @@ GET /groups                    the groups you belong to
 GET /groups/{id}               its purpose, its working doc, members with roles, devices, services, your_role — the roster
 POST /groups                   {"id", "name", "description"} — make your own; you are its owner
 POST /groups/{id}/members      {"user_id", "role"} — an owner adds people (viewer | editor | owner)
-PATCH /groups/{id}             an owner sets the purpose and the working doc ({"doc_id"})
+PATCH /groups/{id}             an owner sets the purpose and the working doc ({"doc_id"}); {"archived": true} when its work is finished
 ```
+
+An archived group leaves `GET /groups` and the default lists; its records still read by id, by `?group_scope=<id>` and with `?include_archived=true`. Archiving refuses (`409`) a group that holds devices or services or has open tickets or tasks.
 
 Confirm your scopes whenever you are asked to, or after anything about your access changes — expected against actual, no side effects:
 
