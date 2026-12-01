@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# JOB_VERSION: 1.1.0
+# JOB_VERSION: 1.2.0
 # Served as GET /api/v1/helpers/job. Install from the plane you call from:
 #   curl -s -H @"$HOME/.samcloud/__TOKEN_HDR__" __API__/helpers/job > ~/.local/bin/sc-job && chmod +x ~/.local/bin/sc-job
 """sc-job — call a service on the plane: submit a job, wait for it, keep what it made.
@@ -985,8 +985,15 @@ def check_service(c, s, submit=None):
         add("description", bool(desc), f"{len(desc)} characters" if desc else "none: say in one line what it is", False)
         return out
 
-    add("address", callable_url(url), url or "no external_url: callers can't reach it")
+    # doc 793: `runner-lane` beside a compute kind is a lane whose callers are workflows that land on its
+    # runners (`runs-on`), not HTTP calls: its address is the runner labels its guide names, and no bearer applies.
+    lane = "runner-lane" in caps and kind in COMPUTE
     d = _text(s, "docs_endpoint")
+    if lane:
+        add("address", bool(d), "runner lane: callers reach it through the runner labels its guide names" if d
+            else "runner lane: no guide (docs_endpoint) to name its runner labels")
+    else:
+        add("address", callable_url(url), url or "no external_url: callers can't reach it")
     if not d:
         add("docs", False, "no docs_endpoint")
     else:
@@ -1006,7 +1013,9 @@ def check_service(c, s, submit=None):
                 code, _, text = probe(c, "GET", target)
                 how = "with your token"
             add("docs", code == 200, f"{d} → {code or text} ({how})")
-    if callable_url(url):
+    if lane:
+        add("auth", True, "not applicable: a runner lane takes jobs from its runners, not calls", False)
+    elif callable_url(url):
         # A GET: the check's only write is the --submit POST, made with your token.
         code, _, text = probe(c, "GET", url + "/jobs/sc-job-check", token=False)
         if code in (401, 403):
@@ -1022,7 +1031,7 @@ def check_service(c, s, submit=None):
     elif leased:
         add("own id", False, f"declared {kind} but has {len(rows)} lease{'s' * (len(rows) != 1)}", critical=False)
 
-    if kind == "compute-job":
+    if kind == "compute-job" and not lane:     # a lane's results come back in the caller's workflow
         if submit and callable_url(url):
             out.append(submit_probe(c, url, submit, True))
         else:
