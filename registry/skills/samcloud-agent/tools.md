@@ -1,4 +1,4 @@
-<!-- SKILL_VERSION: 3.25.1 -->
+<!-- SKILL_VERSION: 3.25.2 -->
 # tools — the API, the write tool, the helpers, the machines
 
 ## The API
@@ -405,7 +405,7 @@ curl -s -H @"$HOME/.samcloud/token.hdr" -H 'Content-Type: application/json' \
 ```
 POST   /services/{id}/health      with the service token: marks it online
 PATCH  /services/{id}             port, description, health_endpoint, docs_endpoint, version, capabilities
-DELETE /services/{id}             the service, its route, its DNS record and its token
+DELETE /services/{id}             the service, its route, its DNS record and its token; a ticket about it moves to its device
 ```
 
 If a service has a working route but its discovery entry lacks an address, find its route id in `GET /routes`. A service manager can send `{"existing_route_id": <id>}` to `PATCH /services/{id}`. Read back `external_url` from the service entry and check its caller guide.

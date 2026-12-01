@@ -2615,25 +2615,28 @@ def delete_service(service_id: str, auth: AuthContext = Depends(get_auth)):
     """Delete a service — the admin, its own token, its creator, or its device's manager."""
     svc = _require_service_manager(auth, service_id)
 
-    # Stop port forward if running
-    if svc.get("slice_port"):
-        forward.stop_forward(svc["slice_port"], service_id)
-
-    # Remove Caddy route and DNS record if subdomain was set
-    caddy_status = None
-    dns_status = None
-    if svc.get("subdomain"):
-        success, msg = caddy.remove_route(svc["subdomain"], (svc.get("domain") or _service_domain()))
-        caddy_status = {"success": success, "message": msg}
-        dns_status = _dns_record("remove", svc["subdomain"], svc.get("domain") or _service_domain())
-
+    # The records go first, in one transaction: if any of it fails, the route, DNS and forward are still
+    # up and the entry is whole. Tearing those down first left a live entry with no route (task 1774).
     with db.transaction() as conn:
+        # A ticket filed about the service keeps its history: it moves to the service's device (#1774;
+        # tickets.service_id references services, so a ticket used to make the delete fail).
+        conn.execute("UPDATE tickets SET device_id = COALESCE(device_id, ?), service_id = NULL "
+                     "WHERE service_id = ?", (svc.get("device_id"), service_id))
         conn.execute("DELETE FROM leases WHERE service_id = ?", (service_id,))
         conn.execute("DELETE FROM routes WHERE service_id = ?", (service_id,))
         conn.execute("DELETE FROM ports WHERE owner_id = ?", (service_id,))
         conn.execute("DELETE FROM tokens WHERE owner_id = ?", (service_id,))
         conn.execute("DELETE FROM group_services WHERE service_id = ?", (service_id,))
         conn.execute("DELETE FROM services WHERE id = ?", (service_id,))
+
+    if svc.get("slice_port"):
+        forward.stop_forward(svc["slice_port"], service_id)
+    caddy_status = None
+    dns_status = None
+    if svc.get("subdomain"):
+        success, msg = caddy.remove_route(svc["subdomain"], (svc.get("domain") or _service_domain()))
+        caddy_status = {"success": success, "message": msg}
+        dns_status = _dns_record("remove", svc["subdomain"], svc.get("domain") or _service_domain())
 
     db.audit("system:admin", "service.deleted", service_id,
              {"caddy": caddy_status, "dns": dns_status})

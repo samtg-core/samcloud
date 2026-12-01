@@ -2,6 +2,12 @@
 
 What each release changed.
 
+## 2026-12-02 — Deleting a service that a ticket names
+
+- **`DELETE /services/{id}` no longer fails on a ticket filed about the service.** `tickets.service_id` references the service, and the delete didn't clear it, so it answered `500` on the foreign key. On 1 Dec that left `wafer-services/nerfstudio-api` registered with no route (task 1774). The delete now moves such a ticket to the service's device (`device_id`, if it had none) and clears its `service_id`, so the ticket and its history stay.
+- **The records go first.** The delete removes the database rows in one transaction, then stops the forward and removes the Caddy route and DNS record. A failure in the records step now leaves the entry and its route as they were. Before this, the route and DNS were already gone when the records step failed.
+- Test: `registry/test_delete_service_ticket.py`.
+
 ## 2026-11-30 — Archive a finished group
 
 - **`PATCH /groups/{id} {"archived": true}`** (owner or admin) sets the group's new `archived_at`. `{"archived": false}` clears it. It answers `409`, naming the reason, while the group holds devices or services, while a ticket or task in it is open, and for `core` and `samcloud-contributors`. Each change is audited as `group.archive` or `group.unarchive` (ticket 1182).
