@@ -43,6 +43,16 @@ between writes. Runtime death is detected even with quiet stdin. SIGTERM cleans
 up only the launched child; abrupt client death can leave that child alive.
 Native ownership must still refuse competing resume. Never recover by process name.
 
+When the Hermes child is gone, the client hands the conversation's model-service
+queue stints back under its writer lock. `queue_release.py` (stdlib only, so it
+needs nothing from the qualified adapter) reads the session's `conversation-stint`
+keys from `samcloud-queue/identity.sqlite` and posts them to
+`/v1/inference/grants/yield` with the provider's own `SAMCLOUD_QUEUE_*` credential.
+That yields; it never releases or cancels work. `--release <plane-uuid>` does only
+this, for a client that died without doing it, and exits 3 if a live client holds
+the conversation. The rail's launcher runs it after the client exits, and its sweep
+runs it for a stream holder found dead. The exit is the trigger; there is no timer.
+
 `--oneshot` reads plain text through EOF. Exit0 requires a full native committed
 turn receipt naming the accepted user row and a final assistant row. Busy input,
 failed/interrupted status, missing or partial receipts (including some compression

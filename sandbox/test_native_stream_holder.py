@@ -13,6 +13,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import fcntl
 import tempfile
 import threading
 import time
@@ -22,6 +23,8 @@ from unittest.mock import Mock, patch
 import uuid
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "clients/hermes"))
+from test_queue_release import make_store, stint_row  # noqa: E402
 NATIVE = r'''
 import json, os, signal, sys, uuid
 from pathlib import Path
@@ -62,16 +65,28 @@ class NativeHolder(unittest.TestCase):
         self.home = self.root / "profile"
         self.home.mkdir()
         self.calls, self.processes = [], []
-        calls = self.calls
+        # The same loopback listener stands in for the model-service queue.
+        self.releases, self.releases_at_close = [], []
+        calls, releases, releases_at_close = self.calls, self.releases, self.releases_at_close
+        lock_held = self.lock_held
 
         class Plane(BaseHTTPRequestHandler):
             def do_POST(self):
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                calls.append((self.command, self.path, data))
+                reply = b"{}"
+                if self.path == "/v1/inference/grants/yield":
+                    releases.append({"keys": data["grant_keys"], "lock_held": lock_held(),
+                                     "auth": self.headers.get("Authorization")})
+                    reply = json.dumps({"grants": [{"grant_key": k, "outcome": "yielded"}
+                                                   for k in data["grant_keys"]]}).encode()
+                else:
+                    if self.command == "PATCH":
+                        releases_at_close.append(len(releases))
+                    calls.append((self.command, self.path, data))
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(b"{}")
+                self.wfile.write(reply)
             do_PATCH = do_POST
             def log_message(self, *_):
                 pass
@@ -79,6 +94,10 @@ class NativeHolder(unittest.TestCase):
         self.http = ThreadingHTTPServer(("127.0.0.1", 0), Plane)
         self.server = threading.Thread(target=self.http.serve_forever, daemon=True)
         self.server.start()
+        queue_env = patch.dict(os.environ, {"SAMCLOUD_QUEUE_API_KEY": "seat-key",
+            "SAMCLOUD_QUEUE_BASE_URL": f"http://127.0.0.1:{self.http.server_port}/v1"})
+        queue_env.start()
+        self.addCleanup(queue_env.stop)
         self.addCleanup(self.cleanup)
         command = shlex.join([sys.executable, str(REPO / "clients/hermes/stream.py"),
                               "--home", str(self.home), "--gateway-command",
@@ -163,6 +182,24 @@ class NativeHolder(unittest.TestCase):
         except (FileNotFoundError, ValueError):
             return {"history":[]}
 
+    def lock_held(self):
+        sid = (getattr(self, "reg", {}).get(getattr(self, "key", ""), {}) or {}).get("sid")
+        if not sid:
+            return None
+        lock = self.home.resolve() / ".samcloud-client" / "conversations" / (sid + ".lock")
+        with open(lock, "a") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return False
+            except BlockingIOError:
+                return True
+
+    def stints(self):
+        """Give the live conversation one queue stint, as a real turn would."""
+        self.wait_for(lambda: bool(self.history()["history"]))
+        make_store(self.home, [stint_row(self.home, self.history()["stored"], "stint-key"),
+                               stint_row(self.home, "another-session", "sibling")])
+
     def row(self, row_id):
         return {"id":row_id, "event_type":"task.commented", "task_id":42,
                 "actor":"peer", "payload":{"body":"work"}}
@@ -228,6 +265,54 @@ class NativeHolder(unittest.TestCase):
                             for method,_,body in self.calls))
         self.rail.sweep(self.reg)
         self.assertEqual(self.reg[self.key]["state"], "closed")
+
+    def test_killed_client_stints_go_back_before_the_binding_closes(self):
+        self.dispatch(1)
+        self.stints()
+        self.assertEqual(self.releases, [])
+        os.kill(self.reg[self.key]["pid"], signal.SIGKILL)  # no orderly client exit
+        self.processes[0].wait(8)
+        self.assertEqual(self.releases, [{"keys": ["stint-key"], "lock_held": True,
+                                          "auth": "Bearer seat-key"}])
+        self.assertEqual(self.releases_at_close, [1])  # release came before the PATCH
+
+    def test_orderly_end_releases_and_a_repeat_is_harmless(self):
+        self.dispatch(1)
+        self.stints()
+        self.rail.close_signal.return_value = ("peer", "done")
+        self.assertEqual(self.dispatch(2), "closing")
+        self.processes[0].wait(8)
+        # The client released after reaping its child; the launcher repeated it.
+        self.assertEqual([r["keys"] for r in self.releases], [["stint-key"], ["stint-key"]])
+        self.assertTrue(all(r["lock_held"] for r in self.releases))
+
+    def test_sweep_releases_a_stream_holder_whose_launcher_is_gone(self):
+        self.dispatch(1)
+        self.stints()
+        entry = self.reg[self.key]
+        launcher = self.processes[0]
+        # A reboot takes the launcher with the client: neither releases.
+        os.killpg(launcher.pid, signal.SIGKILL)
+        launcher.wait(8)
+        self.wait_for(lambda: not self.rail._pid_alive(entry["pid"]))
+        self.assertEqual(self.releases, [])
+        self.rail.sweep(self.reg)
+        self.assertEqual(self.reg[self.key]["state"], "closed")
+        self.wait_for(lambda: len(self.releases) == 1)
+        self.assertEqual(self.releases[0]["keys"], ["stint-key"])
+        self.rail.sweep(self.reg)  # closed already: no second event, no second run
+        for process in self.processes[1:]:
+            process.wait(8)
+        self.assertEqual(len(self.releases), 1)
+
+    def test_sweep_sends_no_release_for_other_holders(self):
+        self.reg["thread-1"] = {"key":"thread-1", "sid":str(uuid.uuid4()), "holder":"oneshot",
+                                "state":"open"}
+        self.rail.sweep(self.reg)
+        self.rail.STREAM_CMD = ""
+        self.rail.release_stream_stints("thread-2", {"sid":str(uuid.uuid4()), "holder":"stream",
+                                                     "pid": 1})
+        self.assertFalse(self.processes)
 
     def test_two_late_oneshots_create_then_resume_not_two_conversations(self):
         self.rail._object_open.return_value = False
