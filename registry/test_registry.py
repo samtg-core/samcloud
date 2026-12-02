@@ -7158,6 +7158,32 @@ class TestPlaneShape(_Uploads):
         assert isinstance(p3["tasks"][0]["tags"], list)
 
 
+class TestUploadFields(_Uploads):
+    """`-F group=work` was silently dropped: the file landed in the uploader's
+    default group with a 200 (ticket 1206). Unknown fields are refused."""
+
+    def test_a_misnamed_group_field_is_refused_and_stores_nothing(self, client):
+        r = client.post("/api/v1/files", data={"group": "work"},
+                        files={"file": ("reel.mp4", b"x", "video/mp4")})
+        assert r.status_code == 422
+        assert "group" in r.json()["detail"] and "group_scope" in r.json()["detail"]
+        assert self._stored() == [] and client.get("/api/v1/files").json()["files"] == []
+
+    def test_a_query_parameter_is_refused(self, client):
+        r = client.post("/api/v1/files?group_scope=work",
+                        files={"file": ("a.txt", b"x", "text/plain")})
+        assert r.status_code == 422 and "?group_scope" in r.json()["detail"]
+        assert self._stored() == []
+
+    def test_the_named_fields_still_upload(self, client):
+        r = client.post("/api/v1/files", files={"file": ("a.txt", b"x", "text/plain")})
+        assert r.status_code == 200, r.text
+        scope = r.json()["group_scope"]
+        r = client.post("/api/v1/files", data={"group_scope": scope},
+                        files={"file": ("b.txt", b"y", "text/plain")})
+        assert r.status_code == 200 and r.json()["group_scope"] == scope
+
+
 class TestFileUploadCap(_Uploads):
     def test_the_generic_binary_type_is_not_the_strictest_tier(self):
         """A Gaussian splat (.ply) is application/octet-stream to every browser,
