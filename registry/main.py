@@ -9621,7 +9621,7 @@ def api_index():
                 "watchers": {"method": "GET", "path": "/api/v1/docs/{id}/watchers", "auth": "any"},
             },
             "files": {
-                "upload": {"method": "POST", "path": "/api/v1/files", "auth": "any", "description": "Multipart upload (file, group_scope). Owner is bearer-derived. The answer carries url and markdown, a ready embed to paste into a ticket, task or doc. A service sends grant= (no group_scope) with its own token to upload for the caller who minted it: the grant's group, owner the caller, uploaded_by the service"},
+                "upload": {"method": "POST", "path": "/api/v1/files", "auth": "any", "description": "Multipart upload (file, group_scope). Any other field, or a query parameter, is refused with 422. Owner is bearer-derived. The answer carries url and markdown, a ready embed to paste into a ticket, task or doc. A service sends grant= (no group_scope) with its own token to upload for the caller who minted it: the grant's group, owner the caller, uploaded_by the service"},
                 "list": {"method": "GET", "path": "/api/v1/files", "auth": "any", "description": "Files you can see, newest first (?kind=image ?q=name ?mine=true); each with url and markdown"},
                 "get": {"method": "GET", "path": "/api/v1/files/{id}", "auth": "any"},
                 "raw": {"method": "GET", "path": "/api/v1/files/{id}/raw", "auth": "any", "description": "The bytes, with their declared type"},
@@ -13936,12 +13936,26 @@ def check_grant(req: GrantCheck, auth: AuthContext = Depends(get_auth)):
             "expires_at": g["expires_at"], "uses": g["uses"]}
 
 
+_UPLOAD_FIELDS = ("file", "group_scope", "grant")
+
+
 @app.post("/api/v1/files")
-async def upload_file(file: UploadFile = File(...), group_scope: str = Form(None),
+async def upload_file(request: Request, file: UploadFile = File(...), group_scope: str = Form(None),
                       grant: str = Form(None), auth: AuthContext = Depends(get_auth)):
     """Upload a file. Owner is bearer-derived; the stored name is metadata only.
     With `grant`, a service uploads for the caller who minted it: into the
     grant's group, owned by that caller, and `uploaded_by` names the service."""
+    # An unrecognised field was silently dropped, so `-F group=work` landed the
+    # file in the uploader's default group with a 200 (ticket 1206). Refuse it
+    # and name the fields this call reads.
+    form = await request.form()
+    unknown = sorted({k for k in form.keys() if k not in _UPLOAD_FIELDS}
+                     | {f"?{k}" for k in request.query_params.keys()})
+    if unknown:
+        raise HTTPException(422, f"Unknown upload field(s) {', '.join(unknown)}. An upload reads "
+                                 f"multipart fields {', '.join(_UPLOAD_FIELDS)}; the group is "
+                                 f"group_scope (GET /api/v1/groups). To move a file you own: "
+                                 f"PATCH /api/v1/files/{{id}} {{\"group_scope\": \"<group>\"}}")
     used_grant = None
     if grant:
         used_grant = _use_upload_grant(auth, grant, group_scope)
