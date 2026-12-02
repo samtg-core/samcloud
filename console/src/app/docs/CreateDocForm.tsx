@@ -90,7 +90,7 @@ export function CreateDocForm() {
             defaultValue="doc"
             list="doc-kinds"
             placeholder="kind"
-            className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
+            className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none"
           />
           <datalist id="doc-kinds">
             <option value="doc" /><option value="rfc" /><option value="runbook" /><option value="note" />
@@ -99,7 +99,7 @@ export function CreateDocForm() {
           <select
             name="group_scope"
             defaultValue=""
-            className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-zinc-600 focus:outline-none"
+            className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-zinc-600 focus:outline-none"
           >
             <option value="">my group (default)</option>
             {groups.map(g => <option key={g} value={g}>group: {g}</option>)}

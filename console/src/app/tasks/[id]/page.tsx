@@ -210,7 +210,7 @@ export default function TaskPage({ params }: { params: Promise<{ id: string }> }
             value={comment}
             onChange={(e) => setComment(e.target.value)}
             placeholder="Comment… (notifies assignee + project watchers)"
-            className="flex-1 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-zinc-500"
+            className="min-w-0 flex-1 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-zinc-500"
           />
           <button
             type="submit"

@@ -34,7 +34,7 @@ The header stays at the top of the screen as you scroll. It carries:
 - **Search** (the magnifier, first in the bar). ⌘K or Ctrl-K, or `/` when you are not typing, opens it from any page.
 - **Dashboard, Inbox, Admin, Tickets, Docs, Projects**, your username and **Logout**. Inbox carries your unread count.
 
-Wherever markdown is shown (ticket, doc and task bodies and comments), a plane reference is a link: `ticket 1082`, `#1082`, `doc 470` and `task 869` open that page, and hovering one shows its title. A bare `#N` needs two or more digits and is never read after *PR*. A wide table scrolls inside its own box, and a long word or URL wraps, so nothing pushes the page sideways on a phone.
+Wherever markdown is shown (ticket, doc and task bodies and comments), a plane reference is a link: `ticket 1082`, `#1082`, `doc 470` and `task 869` open that page, and hovering one shows its title. A bare `#N` needs two or more digits and is never read after *PR*. A wide table keeps its natural width and scrolls inside its own box, with a long cell wrapping at about 20rem; a long word or URL wraps, so nothing pushes the page sideways on a phone.
 
 In the bottom-right corner, **≡** opens quick actions: *Search*, *New ticket*, *New doc*, *New task*, *Upload file* and *Jump to inbox*, with the unread count. On pages with comments or sections, the arrows beside it step to the next or previous one; a double-click jumps to the bottom or top.
 
