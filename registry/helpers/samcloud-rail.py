@@ -801,6 +801,29 @@ def _stream_command(sid: str, resume: bool, *, oneshot=False) -> list:
             "--add-dir", str(TOKEN_PATH.parent), *shlex.split(PERMISSION_ARGS)]
 
 
+def _release_command(sid: str) -> list:
+    """The native client's own release mode for this conversation (doc: the
+    client's README). Only a declared stream client has one."""
+    return shlex.split(STREAM_CMD) + ["--release", sid]
+
+
+def release_stream_stints(key: str, entry: dict) -> None:
+    """A dead native client's queue stints go back on the observation that it
+    is gone. Detached: the rail does not wait on the model service, and the
+    client refuses if a live holder already has the conversation."""
+    if not STREAM_CMD or entry.get("holder", "stream") != "stream" or not entry.get("sid"):
+        return
+    tdir = STATE_DIR / "threads" / key
+    try:
+        tdir.mkdir(parents=True, exist_ok=True)
+        with open(tdir / "err.log", "ab") as err:
+            subprocess.Popen(_release_command(entry["sid"]), env=_holder_env(entry["sid"]),
+                             start_new_session=True, cwd=HOLDER_CWD,
+                             stdin=subprocess.DEVNULL, stdout=err, stderr=err)
+    except OSError as e:
+        log(f"{key}: queue release did not start ({type(e).__name__})")
+
+
 def _wait_stream_ready(path: Path, pid: int, sid: str) -> None:
     """Wait for this client's input endpoint, not for inference or a reply."""
     deadline = time.monotonic() + 45
@@ -858,9 +881,16 @@ def start_stream_holder(key: str, sid: str, prompt: str, resume: bool):
     # `exec 3<&0` keeps the FIFO: a non-interactive sh gives a background job
     # /dev/null as stdin unless it is redirected explicitly. The bearer never
     # enters argv — the exit report reads the 0600 header file by path.
+    # A native client's queue stints (model-service) go back when it exits:
+    # it cannot end or yield a turn it died in. The client does this itself
+    # on an orderly exit; this covers a crash or a kill. Idempotent, and the
+    # client refuses while a live successor holds the conversation. Same
+    # trigger as the close below — the exit — and no clock.
+    release = (f"{shlex.join(_release_command(sid))} </dev/null >> "
+               f"{shlex.quote(str(tdir / 'err.log'))} 2>&1; ") if STREAM_CMD else ""
     script = (
         f"exec 3<&0; {shlex.join(cmd)} <&3 & CP=$!; echo $CP > {shlex.quote(str(pidf))}; "
-        f"wait $CP; RC=$?; TID=$(cat {shlex.quote(str(tidf))} 2>/dev/null); "
+        f"wait $CP; RC=$?; {release}TID=$(cat {shlex.quote(str(tidf))} 2>/dev/null); "
         f"if [ -n \"$TID\" ]; then curl -sS -o /dev/null -m 20 -H @{shlex.quote(str(hdr))} "
         f"-H 'Content-Type: application/json' -X PATCH {shlex.quote(API + '/wake/threads/')}\"$TID\" "
         f"-d '{{\"state\": \"closed\"}}'; fi; exit $RC")
@@ -2433,6 +2463,10 @@ def sweep(reg: dict) -> list:
                 post_binding(key, entry, "closed")
             if st == "open":
                 release_dead_claims(key)
+            # The launcher usually handed the stints back already; a reboot
+            # takes the launcher too, and this is the first pass after it.
+            if entry.get("holder", "stream") == "stream" and entry.get("pid"):
+                release_stream_stints(key, entry)
         notes.append(f"{key}: closed ({'wrapped up' if st == 'closing' else 'process ended'})")
     return notes
 

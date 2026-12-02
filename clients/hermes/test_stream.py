@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import fcntl
 import queue
 import subprocess
 import sys
@@ -13,10 +14,12 @@ import uuid
 from binding import Binding
 from native import ProtocolError
 from stream import message_text
+from test_queue_release import FakeQueue, make_store, stint_row
 
 
 FAKE = r'''
 import json, os, sys, threading
+open(os.path.join(os.environ["HERMES_HOME"], "native.pid"), "w").write(str(os.getpid()))
 def send(**frame):
     print(json.dumps(dict(jsonrpc="2.0", **frame)), flush=True)
 for line in sys.stdin:
@@ -64,14 +67,37 @@ class StreamTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.sid = str(uuid.uuid4())
         self.home = self.tmp.name
+        # The queue service, probed at the moment each release arrives.
+        self.queue = FakeQueue(probe=self.probe)
+        self.addCleanup(self.queue.close)
 
-    def launch(self, *, resume=False, oneshot=False, inherited=None):
-        env = dict(os.environ)
+    def probe(self):
+        lock = Path(self.home).resolve() / ".samcloud-client" / "conversations" / (self.sid + ".lock")
+        with open(lock, "a") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = False
+            except BlockingIOError:
+                held = True
+        try:
+            os.kill(int((Path(self.home) / "native.pid").read_text()), 0)
+            alive = True
+        except (OSError, ValueError):
+            alive = False
+        return {"lock_held": held, "child_alive": alive}
+
+    def keys(self):
+        return [r["body"]["grant_keys"] for r in self.queue.requests]
+
+    def launch(self, *, resume=False, oneshot=False, inherited=None, release=False):
+        env = dict(os.environ, SAMCLOUD_QUEUE_API_KEY="seat-key",
+                   SAMCLOUD_QUEUE_BASE_URL=self.queue.url + "/v1")
         env.pop("SAMCLOUD_SESSION_ID", None)
         if inherited:
             env["SAMCLOUD_SESSION_ID"] = inherited
+        mode = "--release" if release else "--resume" if resume else "--session-id"
         command = [sys.executable, str(Path(__file__).with_name("stream.py")),
-                   "--home", self.home, "--resume" if resume else "--session-id", self.sid]
+                   "--home", self.home, mode, self.sid]
         if oneshot:
             command.append("--oneshot")
         command += ["--", sys.executable, "-u", "-c", FAKE]
@@ -188,6 +214,54 @@ class StreamTest(unittest.TestCase):
                 process.stdin.write(text)
                 process.stdin.close()
                 self.assertEqual(process.wait(5), 1)
+
+    def test_exit_hands_stints_back_once_child_is_gone_under_the_lock(self):
+        process, frames = self.launch()
+        self.assertEqual(frames.get(timeout=5)["type"], "ready")
+        make_store(self.home, [stint_row(self.home, "native-first", "mine"),
+                               stint_row(self.home, "native-other", "sibling")])
+        self.send(process, "busy")
+        frames.get(timeout=5)
+        self.assertEqual(self.queue.requests, [])  # nothing while the client lives
+        process.stdin.close()
+        self.assertEqual(process.wait(12), 0)
+        request, = self.queue.requests
+        self.assertEqual((request["body"], request["auth"], request["lock_held"], request["child_alive"]),
+                         ({"grant_keys": ["mine"]}, "Bearer seat-key", True, False))
+
+    def test_dead_runtime_and_failed_release_keep_the_clients_own_exit(self):
+        make_store(self.home, [stint_row(self.home, "native-first", "mine")])
+        process, frames = self.launch()
+        frames.get(timeout=5)
+        self.send(process, "exit")
+        self.assertEqual(process.wait(12), 1)
+        self.assertEqual(self.keys(), [["mine"]])
+        self.assertFalse(self.queue.requests[0]["child_alive"])
+        self.queue.status = 500
+        self.sid = str(uuid.uuid4())
+        process, frames = self.launch()
+        frames.get(timeout=5)
+        process.stdin.close()
+        self.assertEqual(process.wait(12), 0)
+        self.assertIn("not handed back", process.stderr.read())
+        self.assertEqual(len(self.queue.requests), 2)
+
+    def test_release_mode_runs_for_a_dead_client_only(self):
+        make_store(self.home, [stint_row(self.home, "native-first", "mine")])
+        unmapped, _ = self.launch(release=True)
+        self.assertEqual(unmapped.wait(12), 0)
+        self.assertEqual(self.queue.requests, [])  # no mapping: no native turn, no stint
+        live, frames = self.launch()
+        frames.get(timeout=5)
+        refused, _ = self.launch(release=True)
+        self.assertEqual(refused.wait(12), 3)
+        self.assertEqual(self.queue.requests, [])
+        live.stdin.close()
+        self.assertEqual(live.wait(12), 0)
+        again, _ = self.launch(release=True)
+        self.assertEqual(again.wait(12), 0)
+        self.assertEqual(self.keys(), [["mine"], ["mine"]])  # repeating is harmless at the service
+        self.assertTrue(all(r["lock_held"] for r in self.queue.requests))
 
     def test_no_coercion_of_wrong_envelope(self):
         for frame in (None, [], {"type":"assistant","message":{"role":"user","content":"hi"}},

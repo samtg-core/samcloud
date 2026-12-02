@@ -3,12 +3,18 @@
 
     stream.py --home PROFILE --session-id UUID -- GATEWAY ARG ...
     stream.py --home PROFILE --resume UUID -- GATEWAY ARG ...
+    stream.py --home PROFILE --release UUID -- GATEWAY ARG ...
 
 stdin: the rail's user/message/content JSONL. stdout: native events plus local
 ready/accepted records. A ready record proves the mapping, accepted proves RPC
 acceptance, and neither proves a reply. --oneshot accepts plain text through EOF
 and waits for the native terminal event. Streaming EOF closes this client and
 its child; it does not mean work finished. No production rail selects this yet.
+
+When the Hermes child is gone, its conversation's model-service queue stints
+are handed back (yielded, never released or cancelled; queue_release.py),
+under this conversation's writer lock. --release does only that, for a client
+that died without doing it itself. The exit is the trigger; there is no timer.
 """
 import argparse
 import json
@@ -20,8 +26,9 @@ import signal
 import sys
 import threading
 
-from binding import Binding
+from binding import Binding, BindingError
 from native import Conversation, Gateway, ProtocolError
+import queue_release
 
 
 def message_text(frame):
@@ -52,6 +59,39 @@ def input_lines(fd, gateway):
         while b"\n" in pending:
             line, pending = pending.split(b"\n", 1)
             yield line.decode("utf-8")
+
+
+def release_stints(home, stored_id):
+    """Hand back this conversation's queue stints; the caller holds its lock.
+
+    Runs once its Hermes process is known to be gone. Failure is reported,
+    never raised: it cannot change how the client ended. An unreleased stint
+    stays held until the conversation's next turn ends it."""
+    if not stored_id:
+        return 0
+    try:
+        queue_release.yield_stints(home, stored_id)
+    except Exception as error:
+        print(f"Queue stints not handed back ({type(error).__name__}: {error})",
+              file=sys.stderr, flush=True)
+        return 1
+    return 0
+
+
+def release(args):
+    """The client for this conversation died: release in its place.
+
+    The writer lock is the proof that no client holds the conversation. A
+    live one keeps it, so this refuses rather than yielding a working turn."""
+    try:
+        with Binding(args.home, args.release, resume=True) as binding:
+            return release_stints(binding.home, binding.stored_id)
+    except BlockingIOError:
+        print("Conversation is held by a running client; nothing released", file=sys.stderr)
+        return 3
+    except BindingError:
+        # No saved mapping: no native turn ran, so no stint exists.
+        return 0
 
 
 def run(args):
@@ -131,6 +171,10 @@ def run(args):
             return 0
         finally:
             gateway.close()
+            # close() reaps the child (wait, then terminate, then kill). Only a
+            # child known to be gone hands its stints back, still under the lock.
+            if gateway.process.poll() is not None:
+                release_stints(binding.home, binding.stored_id)
 
 
 def main():
@@ -139,6 +183,8 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--session-id")
     mode.add_argument("--resume")
+    mode.add_argument("--release", metavar="UUID",
+                      help="hand back a dead client's queue stints, then exit")
     parser.add_argument("--oneshot", action="store_true")
     parser.add_argument("--gateway-command", help="explicit native gateway argv, shell-quoted but not shell-executed")
     parser.add_argument("command", nargs=argparse.REMAINDER)
@@ -148,7 +194,7 @@ def main():
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, end)
     try:
-        return run(args)
+        return release(args) if args.release else run(args)
     except KeyboardInterrupt:
         return 130
     except Exception as error:
