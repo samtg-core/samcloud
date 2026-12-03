@@ -1005,14 +1005,54 @@ def main():
               and rig.last_spawn().get("mode") == "stream" and rig.last_spawn().get("flag") == "--resume"
               and rig.last_spawn().get("sid") == rig.binding("doc-800").get("sid"), out[-300:])
 
-        print("  [13] events — a schedule rides its task and is PARKED (inbox only); seat notices are not delivered; nothing wakes the lobby")
+        print("  [13] events — a schedule fires a one-shot turn and holds nothing (ticket 950); seat notices are not delivered; nothing wakes the lobby")
         n_spawn = rig.spawn_count()
         rig.reg.tasks[701] = {"status": "open", "assignee": "tester"}       # my own open task, no instance
-        rig.row_on("task", 701, "schedule.fired", "Scheduled: standup", actor="registry", recurrence="daily")
+        rig.row_on("task", 701, "schedule.fired", "Scheduled: standup", actor="registry", recurrence="every 1h")
         rc, out = rig.dispatch()
-        check("schedule.fired on a task I own → parked, no holder (a recurring schedule would hold a task forever)",
-              "parked (inbox only): schedule.fired@task-701" in out and rig.spawn_count() == n_spawn
-              and not rig.binding("task-701"), out[-300:])
+        s13 = rig.last_spawn()
+        check("schedule.fired on my open task, no instance → one one-shot, fresh session, no resident",
+              rig.verb(out, "task-701") == "oneshot" and rig.spawn_count() == n_spawn + 1
+              and s13.get("mode") == "oneshot" and s13.get("flag") == "--session-id"
+              and "parked" not in out, (rig.verb(out, "task-701"), s13, out[-300:]))
+        sched_in = sorted((rig.state / "threads" / "task-701").glob("oneshot-*.in.txt"))
+        check("the one-shot is told it is scheduled work: one turn, then finish",
+              sched_in and "Scheduled work on task #701. One turn: do what it asks, then finish" in sched_in[-1].read_text()
+              and "Scheduled: standup" in sched_in[-1].read_text(),
+              sched_in[-1].read_text()[:300] if sched_in else "no input file")
+        time.sleep(1.5)
+        check("its binding was open·oneshot while it ran and the wrapper closed it: the firing holds nothing",
+              rig.reg.threads.get(("task", 701), {}).get("state") == "closed"
+              and rig.binding("task-701").get("state") == "closed"
+              and any(b.get("holder") == "oneshot" and b.get("kind") == "task" and b.get("object_id") == 701
+                      for b in rig.reg.posts("/api/v1/wake/threads")),
+              str(rig.reg.threads.get(("task", 701))))
+        sid701 = rig.binding("task-701").get("sid")
+        for n in range(9):            # past the rig's RAIL_ONESHOT_ATTEMPTS (8): a schedule is not capped
+            rig.row_on("task", 701, "schedule.fired", "Scheduled: standup", actor="registry", recurrence="every 1h")
+            rc, out = rig.dispatch()
+            check(f"firing {n + 2}: a one-shot resuming the thread's one conversation, never capped, never a resident",
+                  rig.verb(out, "task-701") == "oneshot" and rig.last_spawn().get("mode") == "oneshot"
+                  and rig.last_spawn().get("flag") == "--resume" and rig.last_spawn().get("sid") == sid701,
+                  (rig.verb(out, "task-701"), rig.last_spawn(), out[-200:]))
+            time.sleep(1.2)
+        check("after every firing nothing is held",
+              rig.binding("task-701").get("state") == "closed" and rig.binding("task-701").get("oneshots", 0) == 0,
+              str(rig.binding("task-701")))
+        rig.row_on("task", 701, "task.commented", "a person replies on the standup task", actor="alice")
+        rc, out = rig.dispatch()
+        check("a person's comment afterwards on the open task resumes the same conversation as a stream, as before",
+              rig.verb(out, "task-701") == "resume" and rig.last_spawn().get("mode") == "stream"
+              and rig.last_spawn().get("sid") == sid701, (rig.verb(out, "task-701"), rig.last_spawn()))
+        pid701 = rig.binding("task-701").get("pid")
+        n_spawn = rig.spawn_count()
+        rig.row_on("task", 701, "schedule.fired", "Scheduled: standup", actor="registry", recurrence="every 1h")
+        rc, out = rig.dispatch()
+        check("a firing while a conversation holds the thread continues into it: same pid, no spawn",
+              rig.verb(out, "task-701") == "continue" and rig.spawn_count() == n_spawn
+              and rig.binding("task-701").get("pid") == pid701, (rig.verb(out, "task-701"), out[-200:]))
+        os.kill(pid701, signal.SIGKILL)
+        rig.gone(pid701)
         rig.row_on("lobby", 0, "wake.dark", "", actor="registry", identity="tester", reason="silent-past-bound")
         rc, out = rig.dispatch()
         check("wake.dark → not delivered (lobby key, never delivered)", "not delivered" in out and "lobby" in out
