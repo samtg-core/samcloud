@@ -338,6 +338,154 @@ def test_the_probe_instruction_is_computable_and_about_the_body():
         "the pen must not carry the instruction that cost doc 361 its body"
 
 
+NEW_PEN = REPO / "registry/helpers/samcloud-new"
+
+
+def test_host_url_body_is_refused_on_replace(tmp_path):
+    """A body embedding a host URL is refused on replace, before the write."""
+    plane = FakePlane()
+    r = run(plane, "see [the fix](https://evil.example/foo) here", tmp_path)
+    assert r.returncode == 3, r.stderr
+    assert "host URL" in r.stderr, r.stderr
+    assert not plane.posts, "a refused write must not reach the wire"
+    plane.stop()
+
+
+def test_host_url_body_is_refused_on_append(tmp_path):
+    plane = FakePlane()
+    r = run(plane, "see [the fix](https://evil.example/foo)", tmp_path, "--append")
+    assert r.returncode == 3, r.stderr
+    assert "host URL" in r.stderr, r.stderr
+    assert not plane.posts
+    plane.stop()
+
+
+def test_host_url_body_with_force_is_written(tmp_path):
+    """--force overrides the refusal — the caller's intent is named, not guessed."""
+    plane = FakePlane()
+    r = run(plane, "embed [the file](https://evil.example/foo) (intentional)", tmp_path, "--force")
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert plane.posts, "--force must write"
+    plane.stop()
+
+
+def test_a_clean_body_with_a_served_ref_passes(tmp_path):
+    """A body using a served ref (relative path) is not refused."""
+    plane = FakePlane()
+    r = run(plane, "see [the fix](/docs/9) here", tmp_path)
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert plane.posts
+    plane.stop()
+
+
+def test_host_url_body_is_refused_on_sc_new_doc(tmp_path):
+    """sc-new refuses a doc body that embeds a host URL, before the create."""
+    home = tmp_path / "home"
+    (home / ".samcloud").mkdir(parents=True, exist_ok=True)
+    (home / ".samcloud" / "token.hdr").write_text("Authorization: Bearer ***")
+    plane = FakeNewPlane()
+    env = dict(os.environ, HOME=str(home), SAMCLOUD_API=plane.url,
+               SAMCLOUD_SESSION_ID="test-conv")
+    env.pop("SAMCLOUD_AUTH_HDR", None)
+    env.pop("SAMCLOUD_TOKEN_FILE", None)
+    body_file = tmp_path / "host_url.md"
+    body_file.write_text("see [the fix](https://evil.example/foo) here")
+    r = subprocess.run([str(NEW_PEN), "doc", "--title", "t", "-f", str(body_file)],
+                       env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 3, r.stderr
+    assert "host URL" in r.stderr, r.stderr
+    assert not plane.posts
+    plane.stop()
+
+
+def test_host_url_body_with_force_is_created_by_sc_new(tmp_path):
+    home = tmp_path / "home"
+    (home / ".samcloud").mkdir(parents=True, exist_ok=True)
+    (home / ".samcloud" / "token.hdr").write_text("Authorization: Bearer ***")
+    plane = FakeNewPlane()
+    env = dict(os.environ, HOME=str(home), SAMCLOUD_API=plane.url,
+               SAMCLOUD_SESSION_ID="test-conv")
+    env.pop("SAMCLOUD_AUTH_HDR", None)
+    env.pop("SAMCLOUD_TOKEN_FILE", None)
+    body_file = tmp_path / "host_url.md"
+    body_file.write_text("see [the fix](https://evil.example/foo) (intentional)")
+    r = subprocess.run([str(NEW_PEN), "doc", "--title", "t", "--force",
+                        "-f", str(body_file)],
+                       env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert plane.posts
+    plane.stop()
+
+
+def test_a_clean_body_is_created_by_sc_new(tmp_path):
+    home = tmp_path / "home"
+    (home / ".samcloud").mkdir(parents=True, exist_ok=True)
+    (home / ".samcloud" / "token.hdr").write_text("Authorization: Bearer ***")
+    plane = FakeNewPlane()
+    env = dict(os.environ, HOME=str(home), SAMCLOUD_API=plane.url,
+               SAMCLOUD_SESSION_ID="test-conv")
+    env.pop("SAMCLOUD_AUTH_HDR", None)
+    env.pop("SAMCLOUD_TOKEN_FILE", None)
+    body_file = tmp_path / "clean.md"
+    body_file.write_text("see [the fix](/docs/9) here")
+    r = subprocess.run([str(NEW_PEN), "doc", "--title", "t", "-f", str(body_file)],
+                       env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert plane.posts
+    plane.stop()
+
+
+def test_host_url_guard_absent_from_origin_main():
+    """The host-URL guard must exist in the pen — this test fails on origin/main's pen.
+
+    The refusal is the one addition no other guard covers: sc-edit's existing guards
+    protect against a bad base_rev and an empty body, not against a body whose
+    embeds are unreadable.
+    """
+    text = PEN.read_text()
+    assert "host URL" in text, \
+        "the host-URL refusal must be in the pen"
+    assert "no URL you built" in text or "not from a URL you built" in text, \
+        "the refusal must name what a URL substitutes for"
+
+
+class FakeNewPlane:
+    """Minimal /docs POST, recording every create."""
+
+    def __init__(self):
+        self.posts = []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _j(self, code, obj):
+                b = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", 0))
+                payload = json.loads(self.rfile.read(n) or b"{}")
+                outer.posts.append((self.path, payload))
+                return self._j(201, {"doc_id": 42, "thread_id": 7})
+
+        self.httpd = HTTPServer(("127.0.0.1", 0), H)
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.port}/api/v1"
+
+    def stop(self):
+        self.httpd.shutdown()
+
+
 def test_the_bearer_never_reaches_argv():
     """#582: a token on a command line is readable by every local account."""
     text = PEN.read_text()

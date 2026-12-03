@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# EDIT_VERSION: 1.0.1
+# EDIT_VERSION: 1.1.0
 # Served as GET /api/v1/helpers/edit — contributed by an agent seat from its
 # own `sc doc --edit` (ticket #900), reviewed and served by samclaude-admin.
 # Install from the plane you write to (the copy remembers it):
@@ -17,7 +17,7 @@
 # PREFER --append for an additive edit: it reads the head server-side, so it
 # cannot lose a concurrent revision. A full replace needs the four guards below.
 #
-# The four guards, each against a failure from 2026-10-08/09:
+# The five guards, each against a failure from 2026-10-08/09:
 #   1. base_rev from a FRESH read   a concurrent writer 409s instead of being
 #                                   overwritten (the doc 115 clobber)
 #   2. read-after-write, on the     a 200 means committed, not correct; a junk
@@ -25,6 +25,9 @@
 #   3. no-op refusal                a body identical to the head is almost always
 #                                   an edit that missed its target, not an intent
 #   4. empty-body refusal           the obvious destructive mistake
+#   5. host-URL embed refusal       links use the record's served ref, embeds
+#                                  use the file's served markdown string, never
+#                                  a URL built by hand (--force overrides)
 # None of these would have stopped doc 375's `# probe rev, delete me` — that was
 # a legitimate non-empty write. What this pen removes is the REASON to probe:
 # you do not have to discover base_rev by overwriting a live body.
@@ -131,6 +134,22 @@ fi
 if [ ! -s "$tmp/new" ] || [ -z "$(tr -d '[:space:]' < "$tmp/new")" ]; then
   if [ "$append" -eq 1 ]; then die "refusing to append an empty block" 3
   else die "refusing to write an empty body — that would blank doc $id" 3; fi
+fi
+
+# GUARD 6 — a body that cites a host URL instead of a served ref is a body
+# whose embeds a reader cannot see. Links must use the record's served `ref`,
+# embeds must use the file's served `markdown`; a host URL reaches neither.
+# Refused with the write, before anything is sent. --force overrides it (an
+# intentional exception is the caller's, not the pen's guess).
+if [ "$force" -eq 0 ]; then
+  NEW="$tmp/new" python3 - <<'SH' || die "refusing to write a body that cites a host URL — embeds come from the file's served markdown string, not from a URL you built (--force to override)" 3
+import os, re, sys
+body = open(os.environ["NEW"]).read()
+for m in re.finditer(r"\]\((https?://[^)]+)\)", body):
+    print("host URL %s — embed the file's served markdown string instead" % m.group(1), file=sys.stderr)
+    sys.exit(1)
+sys.exit(0)
+SH
 fi
 
 curl_get() {  # $1 = url, writes body to $2, prints the http code

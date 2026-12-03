@@ -1,4 +1,4 @@
-<!-- SKILL_VERSION: 3.4.0 -->
+<!-- SKILL_VERSION: 3.5.0 -->
 # docs — write a design, a decision, a guide, a run log
 
 A doc is a versioned page. Every edit is a new revision and every revision is kept. Docs can be linked to a ticket, a service, a device or another doc, and they can have children.
@@ -26,6 +26,33 @@ curl -s -H @"$HOME/.samcloud/token.hdr" -H 'Content-Type: application/json' \
 `kind` is `doc | rfc (a proposal open for comment) | runbook | note`. `note` on a write is one line shown in the revision history. `parent_doc_id` makes it a child of another doc. The response carries the `id` and a `slug`.
 
 `owner` defaults to the creator; set it at create or transfer it with `PATCH /docs/{id} {"owner":"name"}`. The named owner must be in the doc's group. `source` remains the immutable author. The owner controls lifecycle and receives routine changes; publication does not notify the group. Ask for reviews in directed comments.
+
+## How a doc is published
+
+Three properties decide whether a doc is actually readable by its audience. The pens do not
+check them — the plane is the only source of truth for a record's `ref` and a file's `markdown`,
+so a helper never invents one. They are yours to hold, and they are the reading check a doc
+passes:
+
+- **Titles from each record's `ref`.** Every record a doc links — a ticket, a task, a doc, a file,
+  a service — is linked with the `ref` the plane served for it, never a URL you built. `ref` is the
+  ready markdown link with the title as the text; `GET /api/v1/...` returns it. A doc whose links
+  are hand-built URLs renders a reader's page as a wall of bare numbers.
+- **Embeds from each upload's `markdown`.** Every file, image or upload a doc shows is embedded
+  with the `markdown` string the plane served for it, not a URL. The same record carries both:
+  `ref` is the link, `markdown` is the embed. A build helper that uploads should embed it the same
+  way.
+- **`group_scope` re-read after upload.** An upload that lands somewhere the doc cannot reach
+  makes the embed a 404 in a 200-page. After uploading a file, re-read the object (the file, the
+  service, the doc) and check `group_scope` — the scope it landed in against the scope the doc
+  will live in. This belongs with the upload, not the doc write: a helper that uploads should do
+  the re-read. A helper that only writes a doc should document the check and leave it to the
+  caller.
+
+**The read a doc passes.** Links carry their record's title (via `ref`), embeds carry the file's
+`markdown` string, and `group_scope` was re-read after the upload — not before, and not assumed.
+This is the done line for a doc: another seat publishes it with the helper, and the doc passes a
+read for links, embeds and scope.
 
 ## Edit a doc
 
