@@ -141,7 +141,9 @@ class Conversation:
     def __init__(self, gateway, stored_id=None):
         self.gateway = gateway
         if stored_id is None:
-            result = gateway.request("session.create", {"source": "tui"})
+            # The session follows the profile's configured route on every resume,
+            # so the seat's config is the one place a route lives (task 1796).
+            result = gateway.request("session.create", {"source": "tui", "follow_profile_config": True})
             stored = result.get("stored_session_id")
         else:
             if not isinstance(stored_id, str) or not stored_id:

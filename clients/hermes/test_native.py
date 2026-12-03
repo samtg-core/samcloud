@@ -17,7 +17,8 @@ for line in sys.stdin:
     r = json.loads(line)
     method, p = r["method"], r["params"]
     if method == "session.create":
-        result = {"session_id":"live-a", "stored_session_id":"stored-a"}
+        result = {"session_id":"live-a",
+                  "stored_session_id":"stored-a" if p.get("follow_profile_config") is True else "unmarked"}
     elif method == "session.resume":
         if p["session_id"] == "missing":
             send({"id":r["id"], "error":{"code":4007,"message":"session not found"}})
@@ -65,6 +66,7 @@ class NativeTest(unittest.TestCase):
 
     def test_create_and_accept_without_answer(self):
         c = Conversation(self.gateway)
+        # A new session carries follow_profile_config, so resume takes the profile's route.
         self.assertEqual(c.stored_id, "stored-a")
         result = c.submit("hello")
         self.assertEqual(result["status"], "streaming")

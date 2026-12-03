@@ -22,6 +22,12 @@ Hermes returns a separate live RPC handle. Busy input uses `queued: true`, a
 follow-up rather than a redirect/cancellation. Acceptance is not completion or
 proof of a posted reply. An acceptance timeout is ambiguous, never auto-replayed.
 
+A new conversation is created with `follow_profile_config`, so every resume takes
+the route in the profile's `config.yaml`, not the one stored with the session.
+For that to hold, the launcher must not set `HERMES_MODEL`, which Hermes takes
+ahead of config. A session created before this release keeps its stored route
+until its row is marked (task 1796).
+
 `binding.py` saves the plane UUID, explicit profile home and native stored ID
 under the profile's private `.samcloud-client/conversations/` directory. Writes
 are atomic and flushed before input submission. An advisory local lock excludes
