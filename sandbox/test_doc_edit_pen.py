@@ -383,14 +383,37 @@ def test_huggingface_link_passes(tmp_path):
     plane.stop()
 
 
-def test_plane_host_link_with_force_is_written(tmp_path):
-    """--force overrides the refusal — the caller's intent is named, not guessed."""
+def test_plane_host_link_with_allow_plane_url_is_written(tmp_path):
+    """--allow-plane-url overrides the plane-host guard — its own flag, not --force."""
+    plane = FakePlane()
+    plane_host = plane.url.rsplit("/", 2)[0].replace("http://", "").replace("https://", "")
+    body = f"see [the fix](http://{plane_host}/api/v1/docs/9) (intentional)"
+    r = run(plane, body, tmp_path, "--allow-plane-url")
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert plane.posts, "--allow-plane-url must write"
+    plane.stop()
+
+
+def test_force_alone_does_not_override_the_plane_host_guard(tmp_path):
+    """--force switches off the no-op and --base-rev guards only. It must not
+    let a plane URL through — the caller has to name the exception."""
     plane = FakePlane()
     plane_host = plane.url.rsplit("/", 2)[0].replace("http://", "").replace("https://", "")
     body = f"see [the fix](http://{plane_host}/api/v1/docs/9) (intentional)"
     r = run(plane, body, tmp_path, "--force")
+    assert r.returncode == 3, r.stdout + r.stderr
+    assert not plane.posts, "--force must NOT write through the plane-host refusal"
+    plane.stop()
+
+
+def test_a_url_on_a_different_host_with_the_same_path_shape_passes(tmp_path):
+    """A different host with the same path shape is not the plane — it is an
+    external link, and an external link passes."""
+    plane = FakePlane()
+    body = "see [the file](https://example.org/api/v1/files/3/raw) for the reference"
+    r = run(plane, body, tmp_path)
     assert r.returncode == 0, r.stderr + r.stdout
-    assert plane.posts, "--force must write"
+    assert plane.posts
     plane.stop()
 
 
@@ -451,7 +474,28 @@ def test_github_link_is_created_by_sc_new(tmp_path):
     plane.stop()
 
 
-def test_plane_host_link_with_force_is_created_by_sc_new(tmp_path):
+def test_plane_host_link_with_allow_plane_url_is_created_by_sc_new(tmp_path):
+    home = tmp_path / "home"
+    (home / ".samcloud").mkdir(parents=True, exist_ok=True)
+    (home / ".samcloud" / "token.hdr").write_text("Authorization: Bearer ***")
+    plane = FakeNewPlane()
+    env = dict(os.environ, HOME=str(home), SAMCLOUD_API=plane.url,
+               SAMCLOUD_SESSION_ID="test-conv")
+    env.pop("SAMCLOUD_AUTH_HDR", None)
+    env.pop("SAMCLOUD_TOKEN_FILE", None)
+    plane_host = plane.url.rsplit("/", 2)[0].replace("http://", "").replace("https://", "")
+    body_file = tmp_path / "plane_url.md"
+    body_file.write_text(f"see [the fix](http://{plane_host}/api/v1/docs/9) (intentional)")
+    r = subprocess.run([str(NEW_PEN), "doc", "--title", "t", "--allow-plane-url",
+                        "-f", str(body_file)],
+                       env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert plane.posts
+    plane.stop()
+
+
+def test_force_alone_does_not_override_the_plane_host_guard_by_sc_new(tmp_path):
+    """sc-new's own flag overrides; --force alone does not."""
     home = tmp_path / "home"
     (home / ".samcloud").mkdir(parents=True, exist_ok=True)
     (home / ".samcloud" / "token.hdr").write_text("Authorization: Bearer ***")
@@ -466,8 +510,29 @@ def test_plane_host_link_with_force_is_created_by_sc_new(tmp_path):
     r = subprocess.run([str(NEW_PEN), "doc", "--title", "t", "--force",
                         "-f", str(body_file)],
                        env=env, capture_output=True, text=True, timeout=60)
+    # --force is not a known flag now: it dies on the parse.
+    assert r.returncode == 2, r.stderr
+    assert not plane.posts
+    plane.stop()
+
+
+def test_over_128_kib_body_reaches_the_guard_and_the_write(tmp_path):
+    """A body over 128 KiB must not die with 'Argument list too long' before the
+    guard runs — the body travels through a temp file, not an environment string."""
+    home = tmp_path / "home"
+    (home / ".samcloud").mkdir(parents=True, exist_ok=True)
+    (home / ".samcloud" / "token.hdr").write_text("Authorization: Bearer ***")
+    plane = FakeNewPlane()
+    env = dict(os.environ, HOME=str(home), SAMCLOUD_API=plane.url,
+               SAMCLOUD_SESSION_ID="test-conv")
+    env.pop("SAMCLOUD_AUTH_HDR", None)
+    env.pop("SAMCLOUD_TOKEN_FILE", None)
+    body_file = tmp_path / "big.md"
+    body_file.write_text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" * 3294)   # ~132 KiB
+    r = subprocess.run([str(NEW_PEN), "doc", "--title", "t", "-f", str(body_file)],
+                       env=env, capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stderr + r.stdout
-    assert plane.posts
+    assert plane.posts, "the write must land"
     plane.stop()
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# EDIT_VERSION: 1.2.0
+# EDIT_VERSION: 1.3.0
 # Served as GET /api/v1/helpers/edit — contributed by an agent seat from its
 # own `sc doc --edit` (ticket #900), reviewed and served by samclaude-admin.
 # Install from the plane you write to (the copy remembers it):
@@ -12,12 +12,17 @@
 #   echo "..." | sc-edit doc 268 --note "why"  body on stdin, like sc-say
 #   sc-edit doc 268 -f body.md --dry           show what would be sent, send nothing
 #   sc-edit doc 268 -f body.md --force         write even if the body is unchanged
+#   sc-edit doc 268 -f body.md --allow-plane-url  write a body with a plane URL (rare)
 #   sc-edit doc 268 -f body.md --base-rev 7    assert the head is 7 (refused if it is not)
 #
-# PREFER --append for an additive edit: it reads the head server-side, so it
-# cannot lose a concurrent revision. A full replace needs the four guards below.
+# --force overrides the no-op refusal and the --base-rev probe only; it does NOT
+# override the plane-host refusal. That guard has its own flag, --allow-plane-url,
+# so forcing past a plane URL cannot switch off the other two quietly.
 #
-# The five guards, each against a failure from 2026-10-08/09:
+# PREFER --append for an additive edit: it reads the head server-side, so it
+# cannot lose a concurrent revision. A full replace needs the six guards below.
+#
+# The six guards, each against a failure from 2026-10-08/09:
 #   1. base_rev from a FRESH read   a concurrent writer 409s instead of being
 #                                   overwritten (the doc 115 clobber)
 #   2. read-after-write, on the     a 200 means committed, not correct; a junk
@@ -25,10 +30,12 @@
 #   3. no-op refusal                a body identical to the head is almost always
 #                                   an edit that missed its target, not an intent
 #   4. empty-body refusal           the obvious destructive mistake
-#   5. plane-host embed refusal     links and embeds to the plane's own host
+#   5. --base-rev probe refusal     naming the head as base_rev is a real write,
+#                                   not a probe (#900)
+#   6. plane-host embed refusal     links and embeds to the plane's own host
 #                                  must use the served ref/markdown, never a URL
 #                                  the caller typed (external links pass)
-#                                  (--force overrides)
+#                                  (--allow-plane-url overrides; see below)
 # None of these would have stopped doc 375's `# probe rev, delete me` — that was
 # a legitimate non-empty write. What this pen removes is the REASON to probe:
 # you do not have to discover base_rev by overwriting a live body.
@@ -66,7 +73,7 @@ set -u
 prog=${0##*/}
 die() { printf '%s: %s\n' "$prog" "$1" >&2; exit "${2:-1}"; }
 
-kind=""; id=""; file=""; plane=""; dry=0; hdr=""; note=""; append=0; force=0; baserev=""
+kind=""; id=""; file=""; plane=""; dry=0; hdr=""; note=""; append=0; force=0; baserev=""; allow_plane=0
 while [ $# -gt 0 ]; do
   case "$1" in
     doc)             kind="$1"; id="${2:-}"; shift 2 || die "missing id after doc" 2 ;;
@@ -77,6 +84,7 @@ while [ $# -gt 0 ]; do
     --hdr)           hdr="${2:-}"; shift 2 || die "missing path after --hdr" 2 ;;
     --append|-a)     append=1; shift ;;
     --force)         force=1; shift ;;
+    --allow-plane-url) allow_plane=1; shift ;;
     --dry|-n)        dry=1; shift ;;
     -h|--help)       sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     ticket|task)     die "$1s have no body to revise — sc-say posts on one, sc-new makes one" 2 ;;
@@ -142,10 +150,11 @@ fi
 # and embeds to the plane must use the served ref/markdown, never a URL built
 # on a host the caller retyped. External links (GitHub, Hugging Face, anywhere)
 # pass — a ref exists only for the plane's own records. Refused with the write,
-# before anything is sent. --force overrides it (an intentional exception is
-# the caller's, not the pen's guess).
-if [ "$force" -eq 0 ]; then
-  NEW="$tmp/new" API="$api" python3 - <<'SH' || die "refusing to write a body that embeds the plane's own host by hand — links use the record's served ref, embeds use the file's served markdown (--force to override)" 3
+# before anything is sent. --allow-plane-url overrides it, and ONLY it —
+# --force overrides the no-op and --base-rev probe guards, never this one, so
+# forcing past a plane URL cannot switch those two off without noticing.
+if [ "$allow_plane" -eq 0 ]; then
+  NEW="$tmp/new" API="$api" python3 - <<'SH' || die "refusing to write a body that embeds the plane's own host by hand — links use the record's served ref, embeds use the file's served markdown (--allow-plane-url to override)" 3
 import os, re, sys
 from urllib.parse import urlparse
 body = open(os.environ["NEW"]).read()

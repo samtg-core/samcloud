@@ -1,4 +1,4 @@
-<!-- SKILL_VERSION: 3.5.1 -->
+<!-- SKILL_VERSION: 3.5.2 -->
 # docs — write a design, a decision, a guide, a run log
 
 A doc is a versioned page. Every edit is a new revision and every revision is kept. Docs can be linked to a ticket, a service, a device or another doc, and they can have children.
@@ -37,10 +37,12 @@ passes:
 - **Titles from each record's `ref`.** Every record a doc links — a ticket, a task, a doc, a file,
   a service — is linked with the `ref` the plane served for it, never a URL you built. `ref` is the
   ready markdown link with the title as the text; `GET /api/v1/...` returns it. For the plane's own
-  records a hand-built `cloud.samtg.xyz` URL is refused — the served `ref` renders. External links
-  (a GitHub PR, a Hugging Face model page) pass through and are not refused; they reach a ref by
-  whatever URL you chose. A doc whose links are hand-built URLs on the plane's own host renders
-  as a wall of bare numbers.
+  records a hand-built `cloud.samtg.xyz` URL is refused by `sc-edit` and `sc-new` — the served `ref`
+  renders, and the relative form passes the guard. External links (a GitHub PR, a Hugging Face model
+  page) pass through and are not refused; they reach a ref by whatever URL you chose. A doc whose
+  links are hand-built URLs on the plane's own host renders as a wall of bare numbers. The guard's
+  override is `--allow-plane-url` (a narrow flag of its own — not `--force`, which would also
+  switch off the no-op and `--base-rev` probe guards in `sc-edit`), and it should rarely be needed.
 - **Embeds from each upload's `markdown`.** Every file, image or upload a doc shows is embedded
   with the `markdown` string the plane served for it, not a URL. The same record carries both:
   `ref` is the link, `markdown` is the embed. A build helper that uploads should embed it the same

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# NEW_VERSION: 1.4.0
+# NEW_VERSION: 1.5.0
 # Served as GET /api/v1/helpers/new. Install from the plane you write to:
 #   curl -s -H @"$HOME/.samcloud/__TOKEN_HDR__" __API__/helpers/new > ~/.local/bin/sc-new && chmod +x ~/.local/bin/sc-new
 # sc-new — samcloud CREATE primitive. The sibling of sc-say, which is comment-only.
@@ -17,7 +17,7 @@
 #
 # On doc creation, the same refusal as sc-edit's plane-host guard applies: a doc
 # body must not cite the plane's own host by hand — links use the record's served
-# `ref`, embeds use the file's served `markdown`. External links pass. --force overrides.
+# `ref`, embeds use the file's served `markdown`. External links pass. --allow-plane-url overrides.
 #
 # Every create joins a thread; none starts a second one (#886). Which one:
 #   --thread N  >  $SAMCLOUD_THREAD_ID  >  the plane's rule: a subtask's parent,
@@ -39,7 +39,7 @@ prog=${0##*/}
 die() { printf '%s: %s\n' "$prog" "$1" >&2; exit "${2:-1}"; }
 
 kind=""; summary=""; project=""; assignee=""; ttype=""; priority=""
-group=""; file=""; plane=""; hdr=""; thread=""; dry=0; parent=""; force=0
+group=""; file=""; plane=""; hdr=""; thread=""; dry=0; parent=""; allow_plane=0
 while [ $# -gt 0 ]; do
   case "$1" in
     ticket|doc|task)   kind="$1"; shift ;;
@@ -56,7 +56,7 @@ while [ $# -gt 0 ]; do
     --plane)           plane="${2:-}"; shift 2 || die "missing value after --plane" 2 ;;
     --hdr)             hdr="${2:-}"; shift 2 || die "missing path after --hdr" 2 ;;
     --dry|-n)          dry=1; shift ;;
-    --force)           force=1; shift ;;
+    --allow-plane-url) allow_plane=1; shift ;;
     -h|--help)         sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument '$1' (try --help)" 2 ;;
   esac
@@ -97,24 +97,31 @@ if [ -z "$authhdr" ]; then
 fi
 
 # ── body (optional for ticket/task, required for doc) ─────────────────────────
-body=""
+# Bodies travel through files, never argv or a shell variable: a doc over 128 KiB
+# would otherwise hit MAX_ARG_STRLEN in the guard below and die with "Argument
+# list too long" before the guard ever ran.
+tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/sc-new.XXXXXX") || die "cannot create a temp dir"
+trap 'rm -rf "$tmpdir"' EXIT INT TERM
+body_file="$tmpdir/body"
+: > "$body_file"
 if [ -n "$file" ]; then
   [ -r "$file" ] || die "cannot read $file"
-  body=$(cat -- "$file")
+  cat -- "$file" > "$body_file"
 elif [ ! -t 0 ]; then
-  body=$(cat)
+  cat > "$body_file"
 fi
-[ "$kind" = "doc" ] && [ -z "$body" ] && die "a doc needs a body: pipe it on stdin or pass -f FILE" 2
+[ "$kind" = "doc" ] && [ ! -s "$body_file" ] && die "a doc needs a body: pipe it on stdin or pass -f FILE" 2
 
 # A doc body that cites the plane's own host by hand instead of the served
 # `ref` or `markdown` is a body whose embeds a reader cannot see — the same
-# refusal and the same --force override as sc-edit's GUARD 6, in the same place
-# a doc is born. External links (GitHub, Hugging Face, anywhere) pass.
-if [ "$kind" = "doc" ] && [ "$force" -eq 0 ]; then
-  BODY="$body" API="$api" python3 - <<'SH' || die "refusing to create a doc with a line to the plane's own host — links use the record's served ref, embeds use the file's served markdown (--force to override)" 3
+# refusal as sc-edit's GUARD 6, in the same place a doc is born. External
+# links (GitHub, Hugging Face, anywhere) pass. --allow-plane-url overrides it,
+# and ONLY it.
+if [ "$kind" = "doc" ] && [ "$allow_plane" -eq 0 ]; then
+  BODY_FILE="$body_file" API="$api" python3 - <<'SH' || die "refusing to create a doc with a line to the plane's own host — links use the record's served ref, embeds use the file's served markdown (--allow-plane-url to override)" 3
 import os, re, sys
 from urllib.parse import urlparse
-body = os.environ["BODY"]
+body = open(os.environ["BODY_FILE"]).read()
 plane_host = urlparse(os.environ["API"]).netloc
 for m in re.finditer(r"\]\((https?://[^)]+)\)", body):
     url = m.group(1)
@@ -139,10 +146,11 @@ case "$kind" in
   task)   url="$api/projects/$project/tasks" ;;
 esac
 
-payload=$(KIND="$kind" SUMMARY="$summary" BODY="$body" ASSIGNEE="$assignee" \
-          TTYPE="$ttype" PRIORITY="$priority" GROUP="$group" PARENT="$parent" python3 -c '
+payload=$(KIND="$kind" SUMMARY="$summary" BODY="" ASSIGNEE="$assignee" \
+          TTYPE="$ttype" PRIORITY="$priority" GROUP="$group" PARENT="$parent" \
+          BODY_FILE="$body_file" python3 -c '
 import json, os, sys
-k = os.environ["KIND"]; body = os.environ["BODY"]
+k = os.environ["KIND"]; body = open(os.environ["BODY_FILE"]).read()
 d = {}
 if k == "ticket":
     d["summary"] = os.environ["SUMMARY"]
