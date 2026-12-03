@@ -2,6 +2,12 @@
 
 What each release changed.
 
+## 2026-12-03 — Listener 2.10.0: a seat's domain skill is served from its page
+
+- **A seat's own working skill is kept as its page says.** Hermes's domain skills (`producing`, `obelisk-tools`, `samcloud-dev`, `visual-development`) carry no version stamp, so 2.9.0's guard left them out and the runtime went on patching them. A seat now names a page per skill in `wake.env` (`RAIL_DOMAIN_SKILLS="producing=doc:1107"`, `RAIL_DOMAIN_SKILLS_DIR`). The page body is `SKILL.md`, and each active child page titled `<name>.md` is that file beside it (task 1798).
+- **The page is the copy that counts.** A page revision reaches a file that is still equal to what was last served. Any other local difference is kept in `~/.local/state/samcloud/drift/` and put back, on connect and before every wake. Files no page names are left alone, and a page that can't be read leaves the skill as it is.
+- Test: `sandbox/test_listener_domain_skills.py`. Docs: [Rail Operations](docs/Rail%20Operations.md#served-files-stay-as-served), [Rail Clients](docs/Rail%20Clients.md#the-rail).
+
 ## 2026-12-03 — Listener 2.9.0: served files stay as served
 
 - **A served file edited on a seat is put back.** The listener compared version stamps only, and a runtime that edits a file in place leaves the stamp alone. On 3 Dec one Hermes seat's served `samcloud-agent` skill carried 36 patches under an unchanged `SKILL_VERSION`, including rules the plane never served (ticket 1206). The listener now compares the bytes of every stamped skill page on each connect and restores the served copy. Before each wake it re-checks against what it last fetched, with no network.

@@ -295,6 +295,8 @@ For another runtime it writes `RAIL_HOLDER=adapter` and leaves out `MODEL`. To s
 | `RAIL_RUNTIME` | `claude` | the runtime this seat runs. `claude` streams; anything else uses the batch adapter unless `RAIL_STREAM_CMD` is set |
 | `RAIL_STREAM_CMD` | — | a native streaming client's wrapper path; needs `RAIL_HOLDER=stream` |
 | `RAIL_HOLDER` | `stream` | `stream` or `tmux` for a streaming client |
+| `RAIL_DOMAIN_SKILLS` | — | the seat's domain skills served from pages, space-separated `name=doc:N`, e.g. `producing=doc:1107` ([served from its page](Rail%20Operations.md#served-files-stay-as-served)) |
+| `RAIL_DOMAIN_SKILLS_DIR` | — | where those skills live, e.g. `~/.hermes/profiles/rail/skills`; required with `RAIL_DOMAIN_SKILLS` |
 | `RAIL_CWD` | `WAKE_CWD`, else `$HOME` | where holders run, which decides the memory and project files they load. Never under `~/Documents`, `~/Desktop` or `~/Downloads` on macOS. Before starting a tmux holder, the rail marks it trusted in `~/.claude.json` |
 | `RAIL_STATE_DIR` | `~/.samcloud/rail` (the installer writes `~/.samcloud/rail-v3-prod`) | the seat's thread cache, `auth.hdr`, `quiet.json` and per-thread state |
 | `MODEL` | `claude-opus-5` | the Claude model id for holders |
