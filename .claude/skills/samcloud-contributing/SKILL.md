@@ -28,7 +28,7 @@ suite, so a gateway that does not compile cannot be committed.
 
 ```
 git checkout -b change/<name> main
-# commit your change, with its CHANGELOG.md entry (date + what changed; no version)
+# commit your change, with its changelog entry: a new file changes/YYYY-MM-DD-<slug>.md (date + what changed; no version)
 git push -u origin change/<name>
 gh pr create --fill && gh pr merge --merge
 ```
@@ -60,7 +60,7 @@ Every behaviour change updates four things in the same commit:
 | the feature doc | `docs/<Feature>.md` — the mechanism as it now is |
 | the API map | the `/api/v1/` index, when a route is added, removed or reshaped |
 | the skill | the page that teaches the behaviour, with its stamp bumped |
-| the changelog | `CHANGELOG.md`, a new entry at the top headed by the date and what changed; the version is assigned at deploy |
+| the changelog | a new file in `changes/` (`changes/README.md`); `CHANGELOG.md` is folded from them by `scripts/changelog.py fold`, never edited by a feature PR; the version is assigned at deploy |
 
 Docs describe how a thing works. Live state — which devices, services, users exist — is answered by the API (`GET /api/v1/devices`, `/services`, `/users`); link the call rather than copying its output into a doc.
 
