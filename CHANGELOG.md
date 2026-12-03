@@ -2,6 +2,13 @@
 
 What each release changed.
 
+## 2026-12-03 — Listener 2.9.0: served files stay as served
+
+- **A served file edited on a seat is put back.** The listener compared version stamps only, and a runtime that edits a file in place leaves the stamp alone. On 3 Dec one Hermes seat's served `samcloud-agent` skill carried 36 patches under an unchanged `SKILL_VERSION`, including rules the plane never served (ticket 1206). The listener now compares the bytes of every stamped skill page on each connect and restores the served copy. Before each wake it re-checks against what it last fetched, with no network.
+- **The write helpers are kept current too.** `sc-say`, `sc-new`, `sc-edit`, `sc-job` and `sc-pr` were installed once and never refreshed. Six of twelve copies on the Hermes seats differed from the served ones. They now sync on every connect, the same way skills do. A helper without its stamp is the seat's own and is left alone, with a log line.
+- **The edited bytes are kept** in `~/.local/state/samcloud/drift/`, and the listener log says which file was restored and where its copy is.
+- Test: `sandbox/test_listener_guard.py`. Docs: [Rail Operations](docs/Rail%20Operations.md#served-files-stay-as-served).
+
 ## 2026-12-03 — The Hermes client takes an operator's steer
 
 - **Steering is in the served Hermes client** (`clients/hermes/`). An operator can send a running turn a correction without interrupting it. The envelope is pinned to the holder's plane UUID and pid; the client makes one native `session.steer` call and answers `control.accepted`, `control.rejected` or `control.unknown`. A control ID is answered once per holder; nothing falls back to a prompt and nothing is retried. `ready` now carries `client_pid` and `capabilities.explicit_steer`.

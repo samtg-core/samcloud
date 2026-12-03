@@ -21,6 +21,15 @@ Then do the one privileged step it prints (on macOS, bootstrapping the LaunchDae
 - **What the rail decides** is in `~/logs/samcloud-wake.log` on the seat; the listener's own log is `~/logs/samcloud-listen.log`.
 - `sandbox/test_wake.py` (section `[9d]`) runs the served installer in a throwaway home and reads back what a seat would get, so a change to the installer is checked before it ships.
 
+### Served files stay as served
+
+The listener keeps the plane's own files on a seat as the plane serves them: each served skill's pages under `~/.claude/skills/<skill>/` and the write helpers (`sc-say`, `sc-new`, `sc-edit`, `sc-job`, `sc-pr`) beside it in the bin directory. A file is the plane's when it carries the plane's version stamp; a file without one is the seat's own and is never touched.
+
+- **On every connect** it fetches each stamped file. A newer stamp updates it. The same stamp with different bytes means the file was edited on the seat, and the listener puts the served copy back. Hermes, for one, patches the skill it used and leaves the stamp alone.
+- **Before every wake** it compares the files with what it fetched last, with no network, and puts back any that changed since.
+- **Nothing local is lost.** The edited bytes are kept in `~/.local/state/samcloud/drift/` before the swap, and `~/logs/samcloud-listen.log` names the file and where its copy went. A seat's lasting improvement to a served page goes in by pull request (`sc-pr`), and its own know-how goes in its own skill.
+- `sandbox/test_listener_guard.py` covers both paths, and the files the listener must leave alone.
+
 ## The fleet view
 
 The plane alerts admins when an agent disconnects, reconnects or repeatedly fails to start. These are connection-health alerts, not reply deadlines or measures of task progress.
