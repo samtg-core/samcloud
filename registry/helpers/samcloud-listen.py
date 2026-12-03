@@ -27,7 +27,7 @@ import urllib.request
 # it serves; the listener reports it on every connect via POST /wake/register
 # and self-updates (atomic swap + re-exec) when the served version differs.
 # Bump on ANY change to this file.
-RAIL_VERSION = "2.8.0"
+RAIL_VERSION = "2.9.0"
 
 CONF = os.environ.get("SAMCLOUD_WAKE_CONF",
                       os.path.expanduser("~/.config/samcloud/wake.env"))
@@ -375,6 +375,7 @@ def wake(reason, payload, token=None):
                 return
     DEFERRED["pending"] = False
     log(f"wake: {reason}")
+    guard_served()
     sess = new_session_id()
     if token and not RAIL_V3:
         publish_presence(token, WAKE_TIMEOUT + 60)
@@ -713,6 +714,90 @@ def sync_hooks(token):
             log(f"hook {fname} updated {local} -> {m.group(1)}")
 
 
+# Served-content guard (2.9.0, ticket 1206). The stamp says WHICH version a
+# file is, not whether it is still that version: a runtime that edits a skill
+# in place keeps the stamp, so the version compare above never sees the edit.
+# Measured 3 Dec 2026: Hermes's built-in prompt tells it to patch the skill it
+# used, and one seat's served samcloud-agent copy carried 36 such patches under
+# an unchanged SKILL_VERSION, with rules in it the plane never served. So a
+# stamped file whose bytes differ from what the plane serves is put back, and
+# the local bytes are kept beside the drift log rather than lost.
+_SERVED = {}   # path -> text the plane served at the last sync
+DRIFT_DIR = os.path.expanduser("~/.local/state/samcloud/drift")
+
+
+def _restore(path, served, what):
+    """Put the served bytes back if the file differs. True if it did."""
+    try:
+        with open(path) as f:
+            local = f.read()
+    except OSError:
+        return False
+    if local == served:
+        return False
+    keep = None
+    try:
+        os.makedirs(DRIFT_DIR, exist_ok=True)
+        keep = os.path.join(DRIFT_DIR, time.strftime("%Y%m%d-%H%M%S-")
+                            + re.sub(r"[^A-Za-z0-9_.-]", "_", what))
+        with open(keep, "w") as f:
+            f.write(local)
+    except OSError:
+        keep = None
+    _swap_file(path, served)
+    log(f"{what} restored to the served copy (local edits kept at {keep})")
+    return True
+
+
+# The plane's write helpers, kept current the way skills are: stamped means
+# ours, absent is wake-install's to add, unstamped is someone's own.
+HELPER_SPECS = {
+    "sc-say": (r'^# SAY_VERSION: (\S+)', "say"),
+    "sc-new": (r'^# NEW_VERSION: (\S+)', "new"),
+    "sc-edit": (r'^# EDIT_VERSION: (\S+)', "edit"),
+    "sc-job": (r'^# JOB_VERSION: (\S+)', "job"),
+    "sc-pr": (r'^# PR_VERSION: (\S+)', "pr"),
+}
+
+
+def sync_helpers(token):
+    bindir = os.path.dirname(os.path.abspath(sys.argv[0]))
+    for name, (pat, served) in HELPER_SPECS.items():
+        path = os.path.join(bindir, name)
+        try:
+            with open(path) as f:
+                lm = re.search(pat, f.read(), re.M)
+        except OSError:
+            continue
+        if not lm:
+            log(f"helper {name} is unstamped — left alone")
+            continue
+        try:
+            text = _fetch_helper(token, served)
+        except Exception as e:
+            log(f"helper {name} fetch failed ({e.__class__.__name__})")
+            continue
+        m = re.search(pat, text, re.M)
+        if not m:
+            continue
+        _SERVED[path] = text
+        if m.group(1) != lm.group(1):
+            _swap_file(path, text)
+            log(f"helper {name} updated {lm.group(1)} -> {m.group(1)}")
+        else:
+            _restore(path, text, f"helper {name}")
+
+
+def guard_served():
+    """Before a wake: put back any served file edited since the last sync.
+    Local reads only — the network fetch happens on connect."""
+    for path, text in list(_SERVED.items()):
+        try:
+            _restore(path, text, os.path.relpath(path, os.path.expanduser("~")))
+        except Exception as e:
+            log(f"guard check failed for {path}: {e.__class__.__name__}")
+
+
 def sync_skills(token):
     """Install missing skills, then refresh stamped ones. Independent of the
     listener's own version — see the call site for why that matters.
@@ -742,9 +827,14 @@ def sync_skills(token):
         except Exception:
             continue              # offline — fine
         m = re.search(SKILL_STAMP, text, re.M)
-        if m and m.group(1) != local:
+        if not m:
+            continue
+        _SERVED[path] = text
+        if m.group(1) != local:
             _swap_file(path, text)
             log(f"skill {skill}/{fname} updated {local} -> {m.group(1)}")
+        else:
+            _restore(path, text, f"skill {skill}/{fname}")
     # 2.7.10: chunks the plane serves that this seat's EXISTING skill dir lacks.
     # Until now a new page in a skill the seat already had could never arrive:
     # the refresh loop enumerates local files and the install branch only
@@ -913,6 +1003,7 @@ def stream_once(token, last_event_id):
     # connect; failures are logged rather than swallowed, because a silent
     # no-op here is the whole bug.
     sync_skills(token)
+    sync_helpers(token)
     # sync_hooks() retired (2.7.10): the interactive hooks were the pre-feed
     # shape (a prompt-time digest and a Stop heartbeat); a session hears through
     # the subscribe helper. Installed copies on seats are removed by hand.
