@@ -34,6 +34,15 @@ for line in sys.stdin:
             send(id=req["id"],error={"code":4007})
             continue
         result={"session_id":"resumed","session_key":stored}
+    elif method == "session.steer":
+        open(os.path.join(os.environ["HERMES_HOME"], "steers.log"), "a").write(p["text"] + "\n")
+        if p["text"] == "refused":
+            send(id=req["id"],error={"code":4002})
+            continue
+        if p["text"] == "internal":
+            send(id=req["id"],error={"code":-32000})
+            continue
+        result={"status":"queued","session_id":p["session_id"]}
     else:
         text=p["text"]
         if text == "exit": sys.exit(1)
@@ -262,6 +271,73 @@ class StreamTest(unittest.TestCase):
         self.assertEqual(again.wait(12), 0)
         self.assertEqual(self.keys(), [["mine"], ["mine"]])  # repeating is harmless at the service
         self.assertTrue(all(r["lock_held"] for r in self.queue.requests))
+
+    def steer(self, process, control_id, text, *, target=None, **extra):
+        frame = {"type": "steer", "control_id": control_id,
+                 "target": target or {"plane_id": self.sid, "client_pid": process.pid},
+                 "message": {"role": "user", "content": text}, **extra}
+        process.stdin.write(json.dumps(frame) + "\n")
+        process.stdin.flush()
+
+    def steers(self):
+        path = Path(self.home) / "steers.log"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_ready_advertises_pinned_steering(self):
+        process, frames = self.launch()
+        ready = frames.get(timeout=5)
+        self.assertEqual((ready["client_pid"], ready["capabilities"]),
+                         (process.pid, {"explicit_steer": True, "steer_envelope_version": 1}))
+
+    def test_steer_is_a_correction_not_a_prompt(self):
+        process, frames = self.launch()
+        frames.get(timeout=5)
+        self.steer(process, "c-1", "read the review first")
+        receipt = frames.get(timeout=5)
+        self.assertEqual(receipt, {"type": "control.accepted", "control_id": "c-1",
+                                   "requested_action": "steer", "native_status": "queued"})
+        self.assertEqual(self.steers(), ["read the review first"])
+        # The holder keeps taking ordinary input; the steer never became a prompt.
+        self.send(process, "busy")
+        self.assertEqual(frames.get(timeout=5)["type"], "accepted")
+        self.assertTrue(frames.empty())
+
+    def test_repeated_control_id_is_one_rpc(self):
+        process, frames = self.launch()
+        frames.get(timeout=5)
+        self.steer(process, "c-1", "first")
+        frames.get(timeout=5)
+        self.steer(process, "c-1", "first")
+        self.assertTrue(frames.get(timeout=5)["duplicate"])
+        self.steer(process, "c-1", "different text")
+        self.assertEqual(frames.get(timeout=5)["reason"], "id_conflict")
+        self.assertEqual(self.steers(), ["first"])
+
+    def test_wrong_target_or_envelope_is_refused_without_an_rpc(self):
+        process, frames = self.launch()
+        frames.get(timeout=5)
+        self.steer(process, "c-1", "hello", target={"plane_id": self.sid, "client_pid": 1})
+        self.assertEqual(frames.get(timeout=5)["reason"], "wrong_target")
+        self.steer(process, "c-2", "hello", target={"plane_id": str(uuid.uuid4()),
+                                                    "client_pid": process.pid})
+        self.assertEqual(frames.get(timeout=5)["reason"], "wrong_target")
+        self.steer(process, "c-3", "hello", extra_key=True)
+        self.assertEqual(frames.get(timeout=5)["reason"], "invalid_envelope")
+        self.steer(process, "bad id with spaces", "hello")
+        self.assertEqual(frames.get(timeout=5)["reason"], "invalid_envelope")
+        self.assertEqual(self.steers(), [])
+        self.send(process, "busy")  # still serving
+        self.assertEqual(frames.get(timeout=5)["type"], "accepted")
+
+    def test_native_refusal_is_definitive_and_an_internal_error_is_unknown(self):
+        process, frames = self.launch()
+        frames.get(timeout=5)
+        self.steer(process, "c-1", "refused")
+        refused = frames.get(timeout=5)
+        self.assertEqual((refused["type"], refused["error_code"]), ("control.rejected", 4002))
+        self.steer(process, "c-2", "internal")
+        unknown = frames.get(timeout=5)
+        self.assertEqual((unknown["type"], unknown["error_code"]), ("control.unknown", -32000))
 
     def test_no_coercion_of_wrong_envelope(self):
         for frame in (None, [], {"type":"assistant","message":{"role":"user","content":"hi"}},

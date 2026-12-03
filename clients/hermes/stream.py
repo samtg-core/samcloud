@@ -17,9 +17,11 @@ under this conversation's writer lock. --release does only that, for a client
 that died without doing it itself. The exit is the trigger; there is no timer.
 """
 import argparse
+import hashlib
 import json
 import os
 import queue
+import re
 import select
 import shlex
 import signal
@@ -27,7 +29,7 @@ import sys
 import threading
 
 from binding import Binding, BindingError
-from native import Conversation, Gateway, ProtocolError
+from native import Conversation, Gateway, ProtocolError, RpcError
 import queue_release
 
 
@@ -40,6 +42,67 @@ def message_text(frame):
             or not frame["message"]["content"].strip()):
         raise ProtocolError("Expected a user/message/content input envelope")
     return frame["message"]["content"]
+
+
+def steer_input(frame):
+    """Explicit operator envelope; peer text inside a user frame stays text."""
+    if (not isinstance(frame, dict) or set(frame) != {"type", "control_id", "target", "message"}
+            or frame.get("type") != "steer"
+            or not isinstance(frame.get("control_id"), str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", frame["control_id"])):
+        raise ProtocolError("Expected an explicit steer control envelope")
+    target = frame["target"]
+    if (not isinstance(target, dict) or set(target) != {"plane_id", "client_pid"}
+            or not isinstance(target["plane_id"], str)
+            or type(target["client_pid"]) is not int or target["client_pid"] <= 0):
+        raise ProtocolError("A pinned conversation and client PID are required")
+    text = message_text({"type": "user", "message": frame["message"]})
+    return frame["control_id"], target, text
+
+
+def handle_steer(frame, conversation, emit, receipts, *, target):
+    """One RPC per control ID for this holder; errors never trigger prompt replay.
+
+    Keep only hashes and outcome metadata in the receipt cache. A caller must
+    retain its control ID across an ambiguous acknowledgement on this holder.
+    This cache makes no claim about idempotency across holder restarts.
+    """
+    try:
+        control_id, requested_target, text = steer_input(frame)
+    except ProtocolError:
+        emit({"type": "control.rejected", "reason": "invalid_envelope"})
+        return
+    if requested_target != target:
+        emit({"type": "control.rejected", "control_id": control_id,
+              "reason": "wrong_target"})
+        return
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if control_id in receipts:
+        prior_digest, receipt = receipts[control_id]
+        if prior_digest != digest:
+            emit({"type": "control.rejected", "control_id": control_id,
+                  "reason": "id_conflict"})
+        else:
+            emit(dict(receipt, duplicate=True))
+        return
+    receipt = {"control_id": control_id, "requested_action": "steer"}
+    try:
+        result = conversation.steer(text)
+        status = result["status"]
+        receipt.update(type="control.accepted" if status == "queued" else "control.rejected",
+                       native_status=status)
+    except RpcError as error:
+        code = error.error.get("code")
+        # Known pre-action refusals. Internal errors may follow acceptance.
+        definitive = type(code) is int and code in (4002, 4007, 4010, -32600, -32601, -32602)
+        receipt.update(type="control.rejected" if definitive else "control.unknown",
+                       reason="native_rpc_error")
+        if type(code) is int:
+            receipt["error_code"] = code
+    except Exception as error:
+        receipt.update(type="control.unknown", reason=type(error).__name__)
+    receipts[control_id] = digest, receipt
+    emit(receipt)
 
 
 def input_lines(fd, gateway):
@@ -129,7 +192,10 @@ def run(args):
             conversation = Conversation(gateway, binding.stored_id)
             binding.save(conversation.stored_id)
             emit({"type": "ready", "plane_id": plane_id,
-                  "stored_id": conversation.stored_id, "live_id": conversation.live_id})
+                  "stored_id": conversation.stored_id, "live_id": conversation.live_id,
+                  "client_pid": os.getpid(),
+                  "capabilities": {"explicit_steer": True, "steer_envelope_version": 1}})
+            control_receipts = {}
 
             def submit(text):
                 accepted = conversation.submit(text)
@@ -167,7 +233,12 @@ def run(args):
                     # Even this committed completion is not proof of a public reply.
                     return 0
             for line in input_lines(sys.stdin.fileno(), gateway):
-                submit(message_text(json.loads(line)))
+                frame = json.loads(line)
+                if isinstance(frame, dict) and frame.get("type") == "steer":
+                    handle_steer(frame, conversation, emit, control_receipts,
+                                 target={"plane_id": plane_id, "client_pid": os.getpid()})
+                else:
+                    submit(message_text(frame))
             return 0
         finally:
             gateway.close()
