@@ -341,29 +341,54 @@ def test_the_probe_instruction_is_computable_and_about_the_body():
 NEW_PEN = REPO / "registry/helpers/samcloud-new"
 
 
-def test_host_url_body_is_refused_on_replace(tmp_path):
-    """A body embedding a host URL is refused on replace, before the write."""
+def test_plane_host_link_is_refused_on_replace(tmp_path):
+    """A link to the plane's own host built by hand is refused, before the write."""
     plane = FakePlane()
-    r = run(plane, "see [the fix](https://evil.example/foo) here", tmp_path)
+    plane_host = plane.url.rsplit("/", 2)[0].replace("http://", "").replace("https://", "")
+    body = f"see [the fix](http://{plane_host}/api/v1/docs/9) here"
+    r = run(plane, body, tmp_path)
     assert r.returncode == 3, r.stderr
-    assert "host URL" in r.stderr, r.stderr
+    assert "plane URL" in r.stderr, r.stderr
     assert not plane.posts, "a refused write must not reach the wire"
     plane.stop()
 
 
-def test_host_url_body_is_refused_on_append(tmp_path):
+def test_plane_host_link_is_refused_on_append(tmp_path):
     plane = FakePlane()
-    r = run(plane, "see [the fix](https://evil.example/foo)", tmp_path, "--append")
+    plane_host = plane.url.rsplit("/", 2)[0].replace("http://", "").replace("https://", "")
+    body = f"see [the fix](http://{plane_host}/api/v1/files/1/raw)"
+    r = run(plane, body, tmp_path, "--append")
     assert r.returncode == 3, r.stderr
-    assert "host URL" in r.stderr, r.stderr
+    assert "plane URL" in r.stderr, r.stderr
     assert not plane.posts
     plane.stop()
 
 
-def test_host_url_body_with_force_is_written(tmp_path):
+def test_github_link_passes(tmp_path):
+    """An external link is not refused — it reaches a ref by whatever URL it used."""
+    plane = FakePlane()
+    body = "see [the PR](https://github.com/samtg-core/samcloud/pull/69) for the fix"
+    r = run(plane, body, tmp_path)
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert plane.posts
+    plane.stop()
+
+
+def test_huggingface_link_passes(tmp_path):
+    plane = FakePlane()
+    body = "see [the model](https://huggingface.co/org/model) for the reference"
+    r = run(plane, body, tmp_path)
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert plane.posts
+    plane.stop()
+
+
+def test_plane_host_link_with_force_is_written(tmp_path):
     """--force overrides the refusal — the caller's intent is named, not guessed."""
     plane = FakePlane()
-    r = run(plane, "embed [the file](https://evil.example/foo) (intentional)", tmp_path, "--force")
+    plane_host = plane.url.rsplit("/", 2)[0].replace("http://", "").replace("https://", "")
+    body = f"see [the fix](http://{plane_host}/api/v1/docs/9) (intentional)"
+    r = run(plane, body, tmp_path, "--force")
     assert r.returncode == 0, r.stderr + r.stdout
     assert plane.posts, "--force must write"
     plane.stop()
@@ -378,8 +403,17 @@ def test_a_clean_body_with_a_served_ref_passes(tmp_path):
     plane.stop()
 
 
-def test_host_url_body_is_refused_on_sc_new_doc(tmp_path):
-    """sc-new refuses a doc body that embeds a host URL, before the create."""
+def test_relative_plane_embed_passes(tmp_path):
+    """A relative /api/v1/files/N/raw embed is a served markdown, not a host URL."""
+    plane = FakePlane()
+    r = run(plane, "see [the image](/api/v1/files/9/raw) here", tmp_path)
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert plane.posts
+    plane.stop()
+
+
+def test_plane_host_link_is_refused_on_sc_new_doc(tmp_path):
+    """sc-new refuses a doc body that links the plane by hand, before the create."""
     home = tmp_path / "home"
     (home / ".samcloud").mkdir(parents=True, exist_ok=True)
     (home / ".samcloud" / "token.hdr").write_text("Authorization: Bearer ***")
@@ -388,17 +422,18 @@ def test_host_url_body_is_refused_on_sc_new_doc(tmp_path):
                SAMCLOUD_SESSION_ID="test-conv")
     env.pop("SAMCLOUD_AUTH_HDR", None)
     env.pop("SAMCLOUD_TOKEN_FILE", None)
-    body_file = tmp_path / "host_url.md"
-    body_file.write_text("see [the fix](https://evil.example/foo) here")
+    plane_host = plane.url.rsplit("/", 2)[0].replace("http://", "").replace("https://", "")
+    body_file = tmp_path / "plane_url.md"
+    body_file.write_text(f"see [the fix](http://{plane_host}/api/v1/files/1/raw) here")
     r = subprocess.run([str(NEW_PEN), "doc", "--title", "t", "-f", str(body_file)],
                        env=env, capture_output=True, text=True, timeout=60)
     assert r.returncode == 3, r.stderr
-    assert "host URL" in r.stderr, r.stderr
+    assert "plane URL" in r.stderr, r.stderr
     assert not plane.posts
     plane.stop()
 
 
-def test_host_url_body_with_force_is_created_by_sc_new(tmp_path):
+def test_github_link_is_created_by_sc_new(tmp_path):
     home = tmp_path / "home"
     (home / ".samcloud").mkdir(parents=True, exist_ok=True)
     (home / ".samcloud" / "token.hdr").write_text("Authorization: Bearer ***")
@@ -407,8 +442,27 @@ def test_host_url_body_with_force_is_created_by_sc_new(tmp_path):
                SAMCLOUD_SESSION_ID="test-conv")
     env.pop("SAMCLOUD_AUTH_HDR", None)
     env.pop("SAMCLOUD_TOKEN_FILE", None)
-    body_file = tmp_path / "host_url.md"
-    body_file.write_text("see [the fix](https://evil.example/foo) (intentional)")
+    body_file = tmp_path / "github.md"
+    body_file.write_text("see [the PR](https://github.com/samtg-core/samcloud/pull/69)")
+    r = subprocess.run([str(NEW_PEN), "doc", "--title", "t", "-f", str(body_file)],
+                       env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert plane.posts
+    plane.stop()
+
+
+def test_plane_host_link_with_force_is_created_by_sc_new(tmp_path):
+    home = tmp_path / "home"
+    (home / ".samcloud").mkdir(parents=True, exist_ok=True)
+    (home / ".samcloud" / "token.hdr").write_text("Authorization: Bearer ***")
+    plane = FakeNewPlane()
+    env = dict(os.environ, HOME=str(home), SAMCLOUD_API=plane.url,
+               SAMCLOUD_SESSION_ID="test-conv")
+    env.pop("SAMCLOUD_AUTH_HDR", None)
+    env.pop("SAMCLOUD_TOKEN_FILE", None)
+    plane_host = plane.url.rsplit("/", 2)[0].replace("http://", "").replace("https://", "")
+    body_file = tmp_path / "plane_url.md"
+    body_file.write_text(f"see [the fix](http://{plane_host}/api/v1/docs/9) (intentional)")
     r = subprocess.run([str(NEW_PEN), "doc", "--title", "t", "--force",
                         "-f", str(body_file)],
                        env=env, capture_output=True, text=True, timeout=60)
@@ -435,18 +489,18 @@ def test_a_clean_body_is_created_by_sc_new(tmp_path):
     plane.stop()
 
 
-def test_host_url_guard_absent_from_origin_main():
-    """The host-URL guard must exist in the pen — this test fails on origin/main's pen.
+def test_plane_host_guard_absent_from_origin_main():
+    """The plane-host guard must exist in the pen — this test fails on origin/main's pen.
 
     The refusal is the one addition no other guard covers: sc-edit's existing guards
     protect against a bad base_rev and an empty body, not against a body whose
     embeds are unreadable.
     """
     text = PEN.read_text()
-    assert "host URL" in text, \
-        "the host-URL refusal must be in the pen"
-    assert "no URL you built" in text or "not from a URL you built" in text, \
-        "the refusal must name what a URL substitutes for"
+    assert "plane URL" in text, \
+        "the plane-host refusal must be in the pen"
+    assert "served ref" in text, \
+        "the refusal must name what a hand-built URL substitutes for"
 
 
 class FakeNewPlane:

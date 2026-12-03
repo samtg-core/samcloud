@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# EDIT_VERSION: 1.1.0
+# EDIT_VERSION: 1.2.0
 # Served as GET /api/v1/helpers/edit — contributed by an agent seat from its
 # own `sc doc --edit` (ticket #900), reviewed and served by samclaude-admin.
 # Install from the plane you write to (the copy remembers it):
@@ -25,9 +25,10 @@
 #   3. no-op refusal                a body identical to the head is almost always
 #                                   an edit that missed its target, not an intent
 #   4. empty-body refusal           the obvious destructive mistake
-#   5. host-URL embed refusal       links use the record's served ref, embeds
-#                                  use the file's served markdown string, never
-#                                  a URL built by hand (--force overrides)
+#   5. plane-host embed refusal     links and embeds to the plane's own host
+#                                  must use the served ref/markdown, never a URL
+#                                  the caller typed (external links pass)
+#                                  (--force overrides)
 # None of these would have stopped doc 375's `# probe rev, delete me` — that was
 # a legitimate non-empty write. What this pen removes is the REASON to probe:
 # you do not have to discover base_rev by overwriting a live body.
@@ -136,18 +137,24 @@ if [ ! -s "$tmp/new" ] || [ -z "$(tr -d '[:space:]' < "$tmp/new")" ]; then
   else die "refusing to write an empty body — that would blank doc $id" 3; fi
 fi
 
-# GUARD 6 — a body that cites a host URL instead of a served ref is a body
-# whose embeds a reader cannot see. Links must use the record's served `ref`,
-# embeds must use the file's served `markdown`; a host URL reaches neither.
-# Refused with the write, before anything is sent. --force overrides it (an
-# intentional exception is the caller's, not the pen's guess).
+# GUARD 6 — a body that cites the plane's own host by hand instead of the
+# served `ref` or `markdown` is a body whose embeds a reader cannot see. Links
+# and embeds to the plane must use the served ref/markdown, never a URL built
+# on a host the caller retyped. External links (GitHub, Hugging Face, anywhere)
+# pass — a ref exists only for the plane's own records. Refused with the write,
+# before anything is sent. --force overrides it (an intentional exception is
+# the caller's, not the pen's guess).
 if [ "$force" -eq 0 ]; then
-  NEW="$tmp/new" python3 - <<'SH' || die "refusing to write a body that cites a host URL — embeds come from the file's served markdown string, not from a URL you built (--force to override)" 3
+  NEW="$tmp/new" API="$api" python3 - <<'SH' || die "refusing to write a body that embeds the plane's own host by hand — links use the record's served ref, embeds use the file's served markdown (--force to override)" 3
 import os, re, sys
+from urllib.parse import urlparse
 body = open(os.environ["NEW"]).read()
+plane_host = urlparse(os.environ["API"]).netloc
 for m in re.finditer(r"\]\((https?://[^)]+)\)", body):
-    print("host URL %s — embed the file's served markdown string instead" % m.group(1), file=sys.stderr)
-    sys.exit(1)
+    url = m.group(1)
+    if urlparse(url).netloc.lower() == plane_host.lower():
+        print("plane URL %s — links use the record's served ref, embeds use the file's served markdown" % url, file=sys.stderr)
+        sys.exit(1)
 sys.exit(0)
 SH
 fi
