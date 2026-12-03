@@ -3165,6 +3165,52 @@ class TestTaskScheduler:
                               "recurrence": "fortnightly"})
         assert r.status_code == 422
 
+    def test_interval_recurrence_canonical_and_bounded(self, client, tmp_db):
+        # Task 1812: the standing check-ins run every two hours, which no
+        # calendar word says. "every <N>h" is stored in one spelling, 1h to 24h.
+        slug = client.post("/api/v1/projects", json={"name": "sched every"}).json()["slug"]
+        for given, stored in (("every 2h", "every 2h"), ("Every 2 hours", "every 2h"),
+                              ("every 24h", "every 24h"), ("every1hr", "every 1h")):
+            r = client.post(f"/api/v1/projects/{slug}/tasks",
+                            json={"title": given, "scheduled_at": "2027-01-01T09:00:00",
+                                  "recurrence": given})
+            assert r.status_code == 200, (given, r.json())
+            assert client.get(f"/api/v1/tasks/{r.json()['id']}").json()["recurrence"] == stored
+        for bad in ("every 0h", "every 25h", "every 2m", "every h", "every 2 days"):
+            r = client.post(f"/api/v1/projects/{slug}/tasks",
+                            json={"title": bad, "scheduled_at": "2027-01-01T09:00:00",
+                                  "recurrence": bad})
+            assert r.status_code == 422, bad
+        tid = client.post(f"/api/v1/projects/{slug}/tasks", json={"title": "p"}).json()["id"]
+        r = client.patch(f"/api/v1/tasks/{tid}", json={"recurrence": "every 3 hrs"})
+        assert r.status_code == 200, r.json()
+        assert client.get(f"/api/v1/tasks/{tid}").json()["recurrence"] == "every 3h"
+
+    def test_interval_steps_elapsed_time_and_skips_the_backlog(self, client, tmp_db):
+        import main
+        app = _get_app()
+        with TestClient(app) as raw:
+            token, _ = _invite_and_activate(client, raw, "every-target", [])
+            target = AuthedClient(raw, token)
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            # Due 5h ago on a 2h interval: the scheduler was down for two firings.
+            first = now - timedelta(hours=5)
+            tid = self._make_scheduled(client, raw, "every-target", first.isoformat(), "every 2h")
+            assert main._run_task_scheduler_pass(now) == 1
+            fired = [n for n in target.get("/api/v1/notifications").json()["notifications"]
+                     if n["event_type"] == "schedule.fired"]
+            assert len(fired) == 1                        # one late firing, never a burst
+            nxt = datetime.fromisoformat(client.get(f"/api/v1/tasks/{tid}").json()["scheduled_at"])
+            assert nxt == first + timedelta(hours=6)      # stays on the 2h grid, after now
+            assert main._run_task_scheduler_pass(now) == 0
+
+    def test_interval_ignores_dst(self):
+        # Elapsed time, not wall time: across a DST change the gap is still 2h.
+        import main
+        start = datetime(2026, 4, 4, 15, 0, tzinfo=timezone.utc)   # Sydney DST ends 5 Apr 03:00 local
+        nxt = main._advance_schedule(start.isoformat(), "every 2h", start + timedelta(hours=1))
+        assert datetime.fromisoformat(nxt) - start == timedelta(hours=2)
+
     def test_wake_requires_admin(self, client, tmp_db):
         app = _get_app()
         with TestClient(app) as raw:

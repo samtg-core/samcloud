@@ -174,7 +174,7 @@ Schedules are two fields on a task, set on create or with `PATCH`:
 | Field | Values |
 |---|---|
 | `scheduled_at` | An ISO datetime. One without a time zone is read in the operator's time zone (`OPERATOR_TZ`, `UTC` by default; see [Configuration](Configuration.md)). It is stored in UTC. |
-| `recurrence` | `daily`, `weekdays`, `weekly` or `monthly`. `none`, or leaving it out, makes a one-shot schedule. Anything else answers `422`. |
+| `recurrence` | `daily`, `weekdays`, `weekly` or `monthly`, or an interval from `every 1h` to `every 24h` (`every 2 hours` is stored as `every 2h`). `none`, or leaving it out, makes a one-shot schedule. Anything else answers `422`. |
 
 ```bash
 # every weekday at 07:00 operator time
@@ -196,6 +196,7 @@ The scheduler is a loop inside the registry. Its first pass runs 15 seconds afte
 Rules that follow from this:
 
 - **Recurrence steps on the operator's calendar.** A daily 07:00 stays 07:00 local time across daylight-saving changes. `weekdays` skips Saturday and Sunday. `monthly` keeps the day of the month; a day past the month's end is clamped (31 January becomes 28 February), and later months keep the clamped day.
+- **An interval steps in elapsed time.** `every 2h` fires two hours after the last occurrence, whatever the clock does, so a daylight-saving change neither skips a firing nor repeats one. It stays on the grid its first `scheduled_at` set: one due at 09:17 fires at 11:17, 13:17 and so on.
 - **Downtime does not cause a burst.** If the registry was down across several occurrences, the next pass fires once and moves the schedule to the next future occurrence.
 - **A finished task stops firing.** A schedule on a `done` or `cancelled` task stays in its fields but does not fire. Reopen the task and it fires on the next pass if its time has passed.
 - A failing pass is logged and the loop carries on.

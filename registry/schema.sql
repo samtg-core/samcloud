@@ -355,7 +355,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- scheduled_at the registry surfaces the task in the assignee's inbox as
     -- a schedule.fired notification; recurrence re-arms it per calendar.
     scheduled_at    TEXT,                         -- UTC ISO; NULL = not scheduled
-    recurrence      TEXT,                         -- daily | weekdays | weekly | monthly
+    recurrence      TEXT,                         -- daily | weekdays | weekly | monthly | every <N>h
     last_fired_at   TEXT
     , thread_id    INTEGER                    -- v19: the universal thread this task belongs to
 );

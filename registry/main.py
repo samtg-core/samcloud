@@ -884,9 +884,23 @@ def _canon_priority(v):
 # The timer half of #303: AgentWake/schedule.fired delivers, this arms. A
 # scheduled task fires into the assignee's inbox at scheduled_at; recurrence
 # re-arms it on the operator's calendar (a "daily 07:00" stays 07:00 local
-# time across DST, which is why stepping happens in operator tz).
+# time across DST, which is why stepping happens in operator tz). An interval,
+# "every 2h", is elapsed time instead: it steps in UTC, so a DST change neither
+# skips a firing nor fires one twice (task 1812: the standing check-ins run
+# every two hours).
 
 _RECURRENCES = ("daily", "weekdays", "weekly", "monthly")
+_EVERY = _re.compile(r"^every\s*(\d{1,2})\s*(?:h|hr|hrs|hour|hours)$")
+
+
+def _every_hours(recurrence) -> Optional[int]:
+    """Hours in an interval recurrence ("every 2h" -> 2), else None."""
+    m = _EVERY.match(str(recurrence or ""))
+    return int(m.group(1)) if m else None
+
+
+def _is_recurrence(recurrence) -> bool:
+    return recurrence in _RECURRENCES or _every_hours(recurrence) is not None
 
 
 def _canon_schedule(scheduled_at, recurrence):
@@ -896,9 +910,14 @@ def _canon_schedule(scheduled_at, recurrence):
     if recurrence is not None:
         r = str(recurrence).strip().lower()
         recurrence = None if r in ("", "none") else r
-        if recurrence is not None and recurrence not in _RECURRENCES:
+        hours = _every_hours(recurrence)
+        if hours is not None:
+            if not 1 <= hours <= 24:
+                raise ValueError(f"an interval recurrence is every 1h to every 24h (got {r!r})")
+            recurrence = f"every {hours}h"
+        elif recurrence is not None and recurrence not in _RECURRENCES:
             raise ValueError(
-                f"recurrence must be one of {'/'.join(_RECURRENCES)} or none (got {r!r})")
+                f"recurrence must be one of {'/'.join(_RECURRENCES)}, every <N>h, or none (got {r!r})")
     if scheduled_at is not None and scheduled_at != "":
         try:
             dt = datetime.fromisoformat(str(scheduled_at).strip())
@@ -911,7 +930,15 @@ def _canon_schedule(scheduled_at, recurrence):
 
 
 def _advance_schedule(utc_iso: str, recurrence: str, now_utc: datetime) -> str:
-    """Next occurrence strictly after now, stepping on the operator calendar."""
+    """Next occurrence strictly after now, stepping on the operator calendar
+    (an interval steps in elapsed time)."""
+    hours = _every_hours(recurrence)
+    if hours is not None:
+        at = datetime.fromisoformat(utc_iso).astimezone(timezone.utc)
+        if at <= now_utc:
+            behind = (now_utc - at) // timedelta(hours=hours) + 1
+            at += behind * timedelta(hours=hours)
+        return at.isoformat()
     local = datetime.fromisoformat(utc_iso).astimezone(ZoneInfo(OPERATOR_TZ))
     while local.astimezone(timezone.utc) <= now_utc:
         if recurrence == "daily":
@@ -958,7 +985,7 @@ def _run_task_scheduler_pass(now_utc: Optional[datetime] = None) -> int:
             event_bus.emit("schedule.fired", f"task:{t['id']}", payload,
                            scope=f"user:{user['id']}")
         nxt = None
-        if t.get("recurrence") in _RECURRENCES:
+        if _is_recurrence(t.get("recurrence")):
             nxt = _advance_schedule(t["scheduled_at"], t["recurrence"], now_utc)
         db.execute("UPDATE tasks SET scheduled_at = ?, last_fired_at = ? WHERE id = ?",
                    (nxt, now_utc.isoformat(), t["id"]))
@@ -1467,7 +1494,7 @@ class ProjectTaskCreate(StrictModel):
     # in the assignee's inbox as schedule.fired; recurrence re-arms per
     # calendar. Naive datetimes are read in the OPERATOR's timezone.
     scheduled_at: Optional[str] = None      # ISO datetime; "" clears on update
-    recurrence: Optional[str] = None        # daily | weekdays | weekly | monthly
+    recurrence: Optional[str] = None        # daily | weekdays | weekly | monthly | every <N>h
 
     @model_validator(mode="after")
     def _normalize_priority(self):
@@ -1491,7 +1518,7 @@ class ProjectTaskUpdate(StrictModel):
     source_ref: Optional[str] = None
     tags: Optional[list[str]] = None        # full replacement when present
     scheduled_at: Optional[str] = None      # ISO datetime; "" clears the schedule
-    recurrence: Optional[str] = None        # daily | weekdays | weekly | monthly; "" clears
+    recurrence: Optional[str] = None        # daily | weekdays | weekly | monthly | every <N>h; "" clears
 
     @model_validator(mode="after")
     def _normalize_schedule(self):
