@@ -30,6 +30,12 @@ The listener keeps the plane's own files on a seat as the plane serves them: eac
 - **Nothing local is lost.** The edited bytes are kept in `~/.local/state/samcloud/drift/` before the swap, and `~/logs/samcloud-listen.log` names the file and where its copy went. A seat's lasting improvement to a served page goes in by pull request (`sc-pr`), and its own know-how goes in its own skill.
 - `sandbox/test_listener_guard.py` covers both paths, and the files the listener must leave alone.
 
+**A seat's domain skill is served from its page.** A seat's own working skill, such as Hermes's `producing` or `obelisk-tools`, carries no version stamp, so the rules above never covered it, and the runtime patched it freely. A seat can name a page for each one in `wake.env` ([the keys](Rail%20Clients.md#the-rail)). The page body is the skill's `SKILL.md`, and each active child page titled `<name>.md` is that file beside it.
+- On every connect, a page revision replaces a file that is still equal to what was last served. Any other difference is drift: the edited bytes are kept and the page's copy is put back, on connect and again before every wake, with no network.
+- Files in the directory that no page names are left alone.
+- A seat grows its skill by revising the page, which is why each skill's "Grow this skill" line names its own page.
+- `sandbox/test_listener_domain_skills.py` covers install, revision, drift, the offline guard, a failed fetch and a missing directory.
+
 ## The fleet view
 
 The plane alerts admins when an agent disconnects, reconnects or repeatedly fails to start. These are connection-health alerts, not reply deadlines or measures of task progress.

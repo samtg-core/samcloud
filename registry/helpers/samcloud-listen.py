@@ -27,7 +27,7 @@ import urllib.request
 # it serves; the listener reports it on every connect via POST /wake/register
 # and self-updates (atomic swap + re-exec) when the served version differs.
 # Bump on ANY change to this file.
-RAIL_VERSION = "2.9.0"
+RAIL_VERSION = "2.10.0"
 
 CONF = os.environ.get("SAMCLOUD_WAKE_CONF",
                       os.path.expanduser("~/.config/samcloud/wake.env"))
@@ -798,6 +798,84 @@ def guard_served():
             log(f"guard check failed for {path}: {e.__class__.__name__}")
 
 
+# Domain skills from their pages (2.10.0, task 1798). A seat's own working
+# skill (Hermes's `producing`, `obelisk-tools`, ...) has no SKILL_VERSION stamp,
+# so neither sync_skills nor the guard above ever touched it, and the runtime
+# patched it freely. Now a seat names a page per skill in wake.env:
+#   RAIL_DOMAIN_SKILLS="obelisk-tools=doc:1108 producing=doc:1107"
+#   RAIL_DOMAIN_SKILLS_DIR=~/.hermes/profiles/rail/skills
+# The page body is the skill's SKILL.md and each child page titled <name>.md is
+# that file beside it. The page is the copy that counts: a revision there
+# replaces a file still equal to what was last served, and any other difference
+# is drift, kept in DRIFT_DIR and put back (here, and by guard_served before
+# every wake). Files in the directory that no page names are left alone.
+DOMAIN_SKILLS = cfg.get("RAIL_DOMAIN_SKILLS", "")
+DOMAIN_SKILLS_DIR = os.path.expanduser(cfg.get("RAIL_DOMAIN_SKILLS_DIR", ""))
+
+
+def _fetch_doc(token, doc_id):
+    req = urllib.request.Request(f"{API}/docs/{doc_id}",
+                                 headers={"Authorization": f"Bearer {token}"})
+    return json.loads(urllib.request.urlopen(req, timeout=15).read().decode())
+
+
+def _domain_skill_specs():
+    """[(name, doc_id)] from RAIL_DOMAIN_SKILLS; malformed entries are logged."""
+    out = []
+    for item in DOMAIN_SKILLS.split():
+        m = re.fullmatch(r"([A-Za-z0-9_-]{1,64})=doc:([0-9]{1,9})", item)
+        if m:
+            out.append((m.group(1), int(m.group(2))))
+        else:
+            log(f"domain skill entry {item!r} ignored (want name=doc:N)")
+    return out
+
+
+def _page_text(body):
+    # The plane keeps a page body without its final newline; a file has one.
+    return (body or "").rstrip("\n") + "\n"
+
+
+def sync_domain_skills(token):
+    specs = _domain_skill_specs()
+    if not specs:
+        return
+    if not DOMAIN_SKILLS_DIR:
+        log("RAIL_DOMAIN_SKILLS is set without RAIL_DOMAIN_SKILLS_DIR — skipped")
+        return
+    for name, doc_id in specs:
+        try:
+            page = _fetch_doc(token, doc_id)
+            files = {"SKILL.md": _page_text(page.get("body"))}
+            for child in page.get("children") or []:
+                title = child.get("title") or ""
+                if (child.get("status", "active") == "active" and title != "SKILL.md"
+                        and re.fullmatch(r"[A-Za-z0-9_-]{1,64}\.md", title)):
+                    files[title] = _page_text(_fetch_doc(token, child["id"]).get("body"))
+        except Exception as e:
+            log(f"domain skill {name} (doc {doc_id}) fetch failed ({e.__class__.__name__}) — kept as is")
+            continue
+        sdir = os.path.join(DOMAIN_SKILLS_DIR, name)
+        os.makedirs(sdir, exist_ok=True)
+        for fname, text in files.items():
+            path = os.path.join(sdir, fname)
+            what = f"domain skill {name}/{fname}"
+            try:
+                with open(path) as f:
+                    local = f.read()
+            except OSError:
+                local = None
+            last = _SERVED.get(path)
+            _SERVED[path] = text
+            if local == text:
+                continue
+            if local is None or (last is not None and local == last):
+                _swap_file(path, text)
+                log(f"{what} {'installed' if local is None else 'updated'} from doc {doc_id}")
+            else:
+                _restore(path, text, what)
+
+
 def sync_skills(token):
     """Install missing skills, then refresh stamped ones. Independent of the
     listener's own version — see the call site for why that matters.
@@ -1004,6 +1082,7 @@ def stream_once(token, last_event_id):
     # no-op here is the whole bug.
     sync_skills(token)
     sync_helpers(token)
+    sync_domain_skills(token)
     # sync_hooks() retired (2.7.10): the interactive hooks were the pre-feed
     # shape (a prompt-time digest and a Stop heartbeat); a session hears through
     # the subscribe helper. Installed copies on seats are removed by hand.
