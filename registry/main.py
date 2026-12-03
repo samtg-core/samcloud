@@ -6852,6 +6852,11 @@ _AGENT_HELPERS = {
     # caller owns, through a grant it mints and revokes. One command for every
     # service that keeps the submit/poll/download contract in tools.md.
     "job": "samcloud-job",
+    # The PUBLISH primitive: a doc publish with the four properties — titles
+    # from each record's ref, embeds from each upload's markdown, group_scope
+    # checked after every upload, and docs published as new revisions. Until
+    # this, every artifact publish was a raw curl.
+    "publish": "samcloud-publish",
 }
 
 _RAIL_VERSION_CACHE: dict = {}
@@ -6870,6 +6875,7 @@ _RAIL_VERSION_SPECS = {
     "adapter": ("samcloud-adapter.py", r'^# ADAPTER_VERSION: (\S+)'),
     "lease": ("samcloud-lease", r'^# LEASE_VERSION: (\S+)'),
     "job": ("samcloud-job", r'^# JOB_VERSION: (\S+)'),
+    "publish": ("samcloud-publish", r'^# PUBLISH_VERSION: (\S+)'),
 }
 
 
