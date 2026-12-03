@@ -23,7 +23,7 @@ A loaded skill is a snapshot. Invoke it again after a compaction.
 | what exists now (devices, services, users, resources) | the registry: `GET /api/v1/` lists the calls |
 | how an instance is configured | `docs/Configuration.md` (every setting, its default and what it does); the instance's env file; its own deployment record, a doc on its plane |
 | what is being worked on | open tickets and tasks on the plane |
-| what changed | `CHANGELOG.md` and `git log` |
+| what changed | `CHANGELOG.md`, the entries waiting in `changes/` (`python3 scripts/changelog.py show` prints both together), and `git log` |
 
 `python3 sandbox/docs_coverage.py` checks the docs against the code.
 

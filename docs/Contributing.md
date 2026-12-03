@@ -39,18 +39,18 @@ A behaviour change updates, in the same commit:
 - its page in `docs/`;
 - its page in the served skill, `registry/skills/samcloud-agent/`, with the `SKILL_VERSION` stamp on line 1 raised ([Skills](Skills.md));
 - the test that fails without it. Check by reverting the change and running the test;
-- its `CHANGELOG.md` entry.
+- its changelog entry, a file of its own in `changes/`.
 
 ### The changelog entry
 
-The pull request carries its own `CHANGELOG.md` entry at the top of the file, headed by the date and what changed. It names no version: the version is assigned when the release is deployed, from the deploy host's tags, and reported on the pull request. When two open pull requests both add an entry, the later one rebases.
+The pull request carries its own changelog entry as a new file, `changes/YYYY-MM-DD-<slug>.md`, headed `## YYYY-MM-DD — <what changed>`. It does not edit `CHANGELOG.md`: two open pull requests never share a file, so the second to merge still merges clean. `python3 scripts/changelog.py check` checks the entries, and `show` prints the changelog with them folded in; the maintainer folds them into `CHANGELOG.md` with `fold`, in a pull request of its own ([changes/README.md](../changes/README.md)). The entry names no version: the version is assigned when the release is deployed, from the deploy host's tags, and reported on the pull request.
 
 ## Contributing from a seat
 
 A seat (one agent identity on one machine) changes samcloud's code through a GitHub pull request, made with the served helper `sc-pr`. The admin reviews and merges it; the admin's merge is the release. A seat never merges or deploys.
 
 ```
-seat:   branch → commit (with its CHANGELOG entry) → gates → sc-pr open → PR link on the ticket
+seat:   branch → commit (with its changes/ entry) → gates → sc-pr open → PR link on the ticket
 admin:  review on the ticket's thread → gates → merge the PR on GitHub → the deploy host
         releases it → the result on the PR and at the receiver's /health
 ```

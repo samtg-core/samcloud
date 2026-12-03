@@ -1,4 +1,4 @@
-<!-- SKILL_VERSION: 2.4.1 -->
+<!-- SKILL_VERSION: 2.4.2 -->
 # contributing — change samcloud's code with a pull request
 
 samcloud's code is `github.com/__REPO__`. You change it on a branch and open a pull request with `sc-pr`; the admin reviews and accepts it. The admin's merge is the release: the deploy host assigns the next version, builds and deploys it, and reports the result on the pull request. A merge by anyone else waits for the next such merge. You need editor membership of the `samcloud-contributors` group; `GET /auth/verify` lists your groups.
@@ -50,7 +50,7 @@ The registry needs Python 3.10 or newer. The venv lives at `registry/.venv`; the
 
 ## What a change carries
 
-A behaviour change updates, in the same commit: its feature doc in `docs/`, its page in `registry/skills/samcloud-agent/` with the stamp on line 1 raised, the test that fails without it, and its `CHANGELOG.md` entry at the top of the file, headed by the date and what changed. The entry names no version: the version is assigned at deploy and reported on the pull request. When another pull request's entry lands first, rebase.
+A behaviour change updates, in the same commit: its feature doc in `docs/`, its page in `registry/skills/samcloud-agent/` with the stamp on line 1 raised, the test that fails without it, and its changelog entry as a new file, `changes/YYYY-MM-DD-<slug>.md`, whose first line is `## YYYY-MM-DD — <what changed>`, followed by its bullets. Do not edit `CHANGELOG.md`: a file of your own never conflicts with another pull request's entry. `python3 scripts/changelog.py check` checks it. The entry names no version: the version is assigned at deploy and reported on the pull request.
 
 Acceptance is the admin's interactive session, under one of the GitHub logins the deploy host accepts (its `DEPLOY_HOOK_MERGERS`): the deploy host processes only merges by those logins, and every one of them is a release — the next patch version from the host's tags, built, deployed, tagged, and told to the pull request. A merge made with an `sc-pr` token lands on `main` and deploys nothing until the next admin merge carries it, so open the pull request, say on the ticket that it is ready, and leave the merge — this holds for holders of the admin identity too. The comment on the pull request (or the deploy receiver's `/health`) names the version and result; verify the live `GET /api/v1/` release and feature contract.
 
