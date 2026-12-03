@@ -165,3 +165,20 @@ class Conversation:
         if result.get("status") not in ("streaming", "queued"):
             raise ProtocolError("Hermes did not confirm message acceptance")
         return result
+
+    def steer(self, text, *, timeout=30):
+        """Request a non-interrupting correction through the owned RPC writer.
+
+        Hermes calls both a pending steer and compression-time queueing
+        ``queued``. That receipt is acceptance, never proof of consumption.
+        Rejection does not fall back to a prompt; ambiguous replies are not retried.
+        The stdio gateway owns late-steer queueing after the terminal boundary.
+        """
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("A nonempty correction is required")
+        result = self.gateway.request("session.steer", {
+            "session_id": self.live_id, "text": text,
+        }, timeout=timeout)
+        if result.get("status") not in ("queued", "rejected"):
+            raise ProtocolError("Hermes did not establish the correction outcome")
+        return result

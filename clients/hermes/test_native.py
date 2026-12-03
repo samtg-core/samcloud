@@ -36,6 +36,12 @@ for line in sys.stdin:
                   "queued_parameter":p["queued"], "target":p["session_id"]}
         if p["text"] == "bad-status":
             result = {"status":"redirected"}
+    elif method == "session.steer":
+        if p["text"] == "unclear":
+            result = {"status":"maybe"}
+        else:
+            result = {"status": "rejected" if p["text"] == "no" else "queued",
+                      "target":p["session_id"]}
     elif method == "approval-test":
         send({"method":"approval","id":"srq-1","params":{}})
         answer=json.loads(sys.stdin.readline())
@@ -98,6 +104,19 @@ class NativeTest(unittest.TestCase):
     def test_unexpected_acceptance_kind_refused(self):
         with self.assertRaises(ProtocolError):
             Conversation(self.gateway).submit("bad-status")
+
+    def test_steer_targets_the_live_session_and_returns_the_native_outcome(self):
+        c = Conversation(self.gateway)
+        self.assertEqual(c.steer("look at the doc"), {"status": "queued", "target": "live-a"})
+        self.assertEqual(c.steer("no")["status"], "rejected")
+
+    def test_steer_refuses_empty_text_and_an_unestablished_outcome(self):
+        c = Conversation(self.gateway)
+        for text in ("", "   ", None):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                c.steer(text)
+        with self.assertRaises(ProtocolError):
+            c.steer("unclear")
 
     def test_no_automatic_approval(self):
         result = self.gateway.request("approval-test", {})

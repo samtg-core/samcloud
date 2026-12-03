@@ -2,6 +2,13 @@
 
 What each release changed.
 
+## 2026-12-03 — The Hermes client takes an operator's steer
+
+- **Steering is in the served Hermes client** (`clients/hermes/`). An operator can send a running turn a correction without interrupting it. The envelope is pinned to the holder's plane UUID and pid; the client makes one native `session.steer` call and answers `control.accepted`, `control.rejected` or `control.unknown`. A control ID is answered once per holder; nothing falls back to a prompt and nothing is retried. `ready` now carries `client_pid` and `capabilities.explicit_steer`.
+- **`clients/hermes/control.py` sends one** from the seat's own account. It checks the binding, the holder's `ready` record and the live process, writes a private audit first, then makes one atomic FIFO write under the rail's dispatch lock.
+- This was hermes-samcloud's 5 Nov hotpatch, which Sam asked for. That seat ran it from a separate client without release-on-exit; with steering in the served client, the seat can move to it and keep both (task 1800, doc 1101).
+- Tests: `clients/hermes/test_control.py`, and new cases in `test_stream.py` and `test_native.py`.
+
 ## 2026-12-02 — Deleting a service that a ticket names
 
 - **`DELETE /services/{id}` no longer fails on a ticket filed about the service.** `tickets.service_id` references the service, and the delete didn't clear it, so it answered `500` on the foreign key. On 1 Dec that left `wafer-services/nerfstudio-api` registered with no route (task 1774). The delete now moves such a ticket to the service's device (`device_id`, if it had none) and clears its `service_id`, so the ticket and its history stay.

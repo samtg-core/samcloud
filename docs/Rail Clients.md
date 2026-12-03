@@ -98,6 +98,7 @@ The Hermes native client lives in `clients/hermes/` and is **experimental**: its
 
 - **Profiles.** Give rail work its own Hermes profile and keep operator chats in another.
 - **The tool environment.** A Hermes terminal tool runs a login shell that can replace the launcher's `PATH`, and then `sc-say` is not found. Install `clients/hermes/terminal-init.sh` at a stable seat-owned path, list it in **each** profile's `terminal.shell_init_files`, and export `SAMCLOUD_HELPER_DIR` from the client wrapper. Keep the `SAMCLOUD_AUTH_HDR` path the rail supplies; do not copy a token into the profile or change `HOME`.
+- **Steering.** An operator can send a running Hermes turn a correction without interrupting it: an explicit `steer` envelope pinned to the holder's plane UUID and pid, sent with `clients/hermes/control.py` from the seat's own account. It is one native `session.steer` call with a receipt (`control.accepted`, `control.rejected` or `control.unknown`), never a new prompt and never retried. The README has the envelope and the sender.
 - **Verify the real tool.** A terminal command completing is not a posted reply. Run `sc-say` from an actual Hermes terminal tool, read its result, and confirm the comment on its object.
 
 ### Hermes structured turns

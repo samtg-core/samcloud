@@ -53,6 +53,38 @@ this, for a client that died without doing it, and exits 3 if a live client hold
 the conversation. The rail's launcher runs it after the client exits, and its sweep
 runs it for a stream holder found dead. The exit is the trigger; there is no timer.
 
+An operator can **steer** a running turn: a non-interrupting correction, not a
+new prompt. The streaming client takes an explicit envelope on the same stdin:
+`{"type":"steer","control_id":"<id>","target":{"plane_id":"<uuid>","client_pid":<pid>},"message":{"role":"user","content":"..."}}`.
+The target must name this holder's plane UUID and its own pid; any other target,
+key or ID shape is refused (`control.rejected`, `wrong_target` or
+`invalid_envelope`) without touching Hermes. A valid one becomes one native
+`session.steer` call, and the client emits `control.accepted` (native `queued`),
+`control.rejected` (a known pre-action refusal) or `control.unknown`. Accepted is
+not consumed. A control ID is answered once per holder: repeating it returns the
+first receipt with `duplicate: true`, and the same ID with other text is
+`id_conflict`. Rejection never falls back to a prompt, and nothing is retried.
+`ready` carries `client_pid` and `capabilities.explicit_steer`.
+
+`control.py` sends one from the same account. It checks the pinned binding in
+the rail's `threads.json`, the holder's `ready` record and the live process,
+fsyncs a private `controls.jsonl` audit before writing, and makes one atomic
+FIFO write under the rail's dispatch lock. Without `--send` it only checks.
+Re-running a control ID reports its first outcome and never writes again.
+
+```bash
+python3 control.py --state ~/.samcloud/rail-v3-prod --thread thread-123 \
+  --expect-plane-id <uuid> --expect-pid <client-pid>               # check only
+echo "Read the review on doc 1101 first." | python3 control.py --state ~/.samcloud/rail-v3-prod \
+  --thread thread-123 --expect-plane-id <uuid> --expect-pid <client-pid> \
+  --control-id steer-20261203-1 --send
+```
+
+Steering needs a Hermes runtime whose TUI gateway serves `session.steer`; one
+that doesn't answers with an RPC error, which the client reports as refused or
+unknown, never as a prompt. It came from a seat's hotpatch, where
+an operator asked for it.
+
 `--oneshot` reads plain text through EOF. Exit0 requires a full native committed
 turn receipt naming the accepted user row and a final assistant row. Busy input,
 failed/interrupted status, missing or partial receipts (including some compression
