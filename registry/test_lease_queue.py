@@ -352,3 +352,6 @@ def test_every_lease_event_names_its_service(client, resource, monkeypatch):
     kinds = [k for k, _ in seen if k.startswith('lease.')]
     assert kinds == ['lease.granted', 'lease.queued', 'lease.renewed', 'lease.cancelled', 'lease.released']
     assert all(p['service_id'] == 'admission-host/lane' for k, p in seen if k.startswith('lease.'))
+    holder = client.get('/api/v1/auth/verify').json()
+    name = holder.get('username') or holder.get('identity')
+    assert name and all(p['holder'] == name for k, p in seen if k.startswith('lease.'))

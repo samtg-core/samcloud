@@ -245,3 +245,4 @@ def test_rollover_event_names_the_service_and_its_predecessor(client, memory_res
     assert len(rolled) == 1
     assert rolled[0]['previous_id'] == lease
     assert rolled[0]['service_id'] == 'rollover-host/lane'
+    assert rolled[0]['holder']

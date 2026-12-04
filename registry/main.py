@@ -12304,6 +12304,19 @@ LEASE_MAX_TOTAL_S = 1800
 LEASE_MAX_TOTAL_HARD_S = 21600
 
 
+def _emit_lease(kind: str, lease_id: str, payload: dict) -> None:
+    """Publish a lease event naming its holder: the identity that asked for it.
+    Many leases name no service, so without the holder a reader of the stream
+    could not attribute them (ticket 1235). Visibility is unchanged: a lease
+    event reaches whoever can see its resource, and the resource read already
+    lists each lease's holder."""
+    row = db.query_one(
+        "SELECT l.agent_id, u.username FROM leases l "
+        "LEFT JOIN users u ON l.agent_id = 'user:' || u.id WHERE l.id = ?", (lease_id,))
+    holder = (row.get("username") or row.get("agent_id")) if row else None
+    event_bus.emit(kind, lease_id, {**payload, "holder": holder})
+
+
 def _publish_lease_moves(moves: dict) -> None:
     """After commit: the waiters a reap or a release just granted, and the waits
     that ran out. Readers of the event stream see a promotion the moment the
@@ -12315,13 +12328,13 @@ def _publish_lease_moves(moves: dict) -> None:
                   "waited_s": row.get("waited_s")})
         # The same kind a direct grant publishes — a consumer waiting for its grant
         # listens for one thing — with `promoted` and `waited_s` saying it queued.
-        event_bus.emit("lease.granted", row["id"],
+        _emit_lease("lease.granted", row["id"],
                        {"lease_id": row["id"], "resource_id": row["resource_id"],
                         "service_id": row.get("service_id"), "memory_mb": row.get("memory_mb"),
                         "exclusive": bool(row.get("exclusive")), "expires_at": row.get("expires_at"),
                         "promoted": True, "waited_s": row.get("waited_s")})
     for row in moves.get("wait_expired") or []:
-        event_bus.emit("lease.wait_expired", row["id"],
+        _emit_lease("lease.wait_expired", row["id"],
                        {"lease_id": row["id"], "resource_id": row["resource_id"],
                         "service_id": row.get("service_id")})
     for row in moves.get("expired") or []:
@@ -12329,7 +12342,7 @@ def _publish_lease_moves(moves: dict) -> None:
         # processes are gone is not known, and the event says so rather than
         # reading like a release. On a `free` resource its bytes are free in the
         # ledger from here; on a `hold` resource they stay charged until settled.
-        event_bus.emit("lease.expired", row["id"],
+        _emit_lease("lease.expired", row["id"],
                        {"lease_id": row["id"], "resource_id": row["resource_id"],
                         "service_id": row.get("service_id"), "memory_mb": row.get("memory_mb"),
                         "exclusive": bool(row.get("exclusive")), "reason": "ttl_expired",
@@ -12337,7 +12350,7 @@ def _publish_lease_moves(moves: dict) -> None:
     for row in moves.get("invalid") or []:
         # A queued row whose dimensions could not be trusted left the queue without
         # ever touching the ledger (codex, PR 100 review).
-        event_bus.emit("lease.expired", row["id"],
+        _emit_lease("lease.expired", row["id"],
                        {"lease_id": row["id"], "resource_id": row["resource_id"],
                         "service_id": row.get("service_id"), "memory_mb": row.get("memory_mb"),
                         "reason": "invalid_claim",
@@ -12617,7 +12630,7 @@ def _publish_lease_group(result):
         payload = {'lease_id': lease['id'], 'resource_id': lease['resource_id'],
                    'service_id': lease.get('service_id')}
         db.audit(effects.actor, kind, lease['id'], payload)
-        event_bus.emit(kind, lease['id'], payload)
+        _emit_lease(kind, lease['id'], payload)
     for event in effects.events:
         payload = {**event['data'], 'sequence': event['sequence']}
         db.audit(effects.actor, event['kind'], event['group_id'], payload)
@@ -12775,7 +12788,7 @@ def _publish_lease_reservation(resource_id, req, body, metadata, actor):
         db.audit(actor, "lease.queued", lease_id,
                  {"resource_id": resource_id, "memory_mb": req.memory_mb,
                   "queue_position": body['queue_position'], "wait_until": body['wait_until']})
-        event_bus.emit('lease.queued', lease_id,
+        _emit_lease('lease.queued', lease_id,
                        {'lease_id': lease_id, 'resource_id': resource_id,
                         'service_id': req.service_id, 'memory_mb': req.memory_mb,
                         'queue_position': body['queue_position'],
@@ -12798,7 +12811,7 @@ def _publish_lease_reservation(resource_id, req, body, metadata, actor):
                   "ttl_seconds": EXCLUSIVE_DEFAULT_TTL_S,
                   "why": "exclusive lease requested with no duration"})
 
-    event_bus.emit("lease.granted", lease_id,
+    _emit_lease("lease.granted", lease_id,
                    {"lease_id": lease_id, "resource_id": resource_id,
                     "service_id": req.service_id, "memory_mb": req.memory_mb})
 
@@ -12809,7 +12822,7 @@ def _publish_lease_reservation(resource_id, req, body, metadata, actor):
 def rollover_lease(lease_id: str, req: RolloverRequest, auth: AuthContext = Depends(get_auth)):
     return rollover_residency(lease_id, req, auth,
         require_manage=_require_visible_resource, default_max_total=LEASE_MAX_TOTAL_S,
-        emit=event_bus.emit)
+        emit=_emit_lease)
 
 
 @app.post("/api/v1/leases/{lease_id}/renew")
@@ -12924,7 +12937,7 @@ def renew_lease(lease_id: str, req: LeaseRenew, auth: AuthContext = Depends(get_
     db.audit(auth.owner_id, "lease.renewed", lease_id,
              {"resource_id": lease["resource_id"], "ttl_seconds": ttl,
               "extended_by_s": extended, "expires_at": new_expires.isoformat()})
-    event_bus.emit("lease.renewed", lease_id,
+    _emit_lease("lease.renewed", lease_id,
                    {"lease_id": lease_id, "resource_id": lease["resource_id"],
                     "service_id": lease.get("service_id"), "extended_by_s": extended})
 
@@ -12996,7 +13009,7 @@ def release_lease(lease_id: str, auth: AuthContext = Depends(get_auth)):
     db.audit(auth.owner_id, kind, lease_id,
              {"resource_id": lease["resource_id"], "was": lease.get("status")})
 
-    event_bus.emit(kind, lease_id,
+    _emit_lease(kind, lease_id,
                    {"lease_id": lease_id, "resource_id": lease["resource_id"],
                     "service_id": lease.get("service_id")})
     _publish_lease_moves(moves)
