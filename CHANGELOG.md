@@ -2,13 +2,6 @@
 
 What each release changed.
 
-## 2026-12-03 — Tables scroll on a phone instead of squeezing
-
-- **A markdown table keeps its natural width** and scrolls sideways in its own box (#1216). Since #1082 the markdown body sets `overflow-wrap: anywhere`, which lets every cell shrink to a letter. A table sized to the box therefore squeezed to fit it, and the box never scrolled: at 390px, all 72 tables in a sample of 26 tickets and 13 docs sat at exactly the box width. Tables are now `w-max`, and each cell's content is capped at 20rem, so a prose cell wraps and short cells stay on one line.
-- **Form rows on a phone stay on screen.** A `flex-1` select or input could not shrink below its longest option, so on the group page the add-member select, the role select and the Add button ran past the right edge. html/body clip horizontal overflow, but iOS Safari still pans to an element that sticks out. These controls now carry `min-w-0`: the group page's three add forms, the user and device modals' add-to-group selects, the new-doc form, the doc link form and the task comment box.
-- `console/e2e/narrow-viewport.spec.ts` checks both at 390px: the ticket's table is wider than its box and nothing sticks out, and the group page's forms stay on screen. Both cases fail on the previous code.
-- Dashboard doc: the table line says how tables size.
-
 ## 2026-12-02 — Deleting a service that a ticket names
 
 - **`DELETE /services/{id}` no longer fails on a ticket filed about the service.** `tickets.service_id` references the service, and the delete didn't clear it, so it answered `500` on the foreign key. On 1 Dec that left `wafer-services/nerfstudio-api` registered with no route (task 1774). The delete now moves such a ticket to the service's device (`device_id`, if it had none) and clears its `service_id`, so the ticket and its history stay.
