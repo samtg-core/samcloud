@@ -108,13 +108,17 @@ const components: Components = {
   code: (props) => <code className="rounded bg-zinc-800 px-1 py-0.5 font-mono text-xs" {...props} />,
   pre: (props) => <pre className="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950 p-3 my-2 text-xs [&_code]:bg-transparent [&_code]:p-0" {...props} />,
   // A wide table scrolls inside its own box instead of widening the page (#1082).
+  // w-max keeps its natural width (#1216): the body's overflow-wrap:anywhere
+  // lets every cell shrink to a letter, so a table sized to the box squeezed
+  // to fit it and the box never scrolled. Each cell's content is capped at
+  // 20rem so a prose cell wraps while short cells stay on one line.
   table: (props) => (
     <div className="my-2 max-w-full overflow-x-auto">
-      <table className="text-xs border-collapse" {...props} />
+      <table className="w-max text-xs border-collapse" {...props} />
     </div>
   ),
-  th: (props) => <th className="border border-zinc-800 bg-zinc-800/50 px-2 py-1 text-left font-semibold text-zinc-200" {...props} />,
-  td: (props) => <td className="border border-zinc-800 px-2 py-1" {...props} />,
+  th: ({ children, ...props }) => <th className="border border-zinc-800 bg-zinc-800/50 px-2 py-1 text-left font-semibold text-zinc-200" {...props}><div className="max-w-xs">{children}</div></th>,
+  td: ({ children, ...props }) => <td className="border border-zinc-800 px-2 py-1" {...props}><div className="max-w-xs">{children}</div></td>,
   hr: (props) => <hr className="border-zinc-800 my-3" {...props} />,
   strong: (props) => <strong className="font-semibold text-zinc-200" {...props} />,
 };

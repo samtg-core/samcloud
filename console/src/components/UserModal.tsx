@@ -290,7 +290,7 @@ export default function UserModal({ user, onClose, onUpdate }: UserModalProps) {
                       <select
                         value={addGroupId}
                         onChange={(e) => setAddGroupId(e.target.value)}
-                        className="flex-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-1.5 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
+                        className="min-w-0 flex-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-1.5 text-xs text-zinc-100 focus:border-blue-500 focus:outline-none"
                       >
                         <option value="">Add to group...</option>
                         {available.map(g => (

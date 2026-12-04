@@ -296,7 +296,7 @@ export default function DocDetailPage({ params }: { params: Promise<{ id: string
                 <option value="doc">doc</option>
               </select>
               <input name="target_id" placeholder="id / slug"
-                className="flex-1 rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none" />
+                className="min-w-0 flex-1 rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 placeholder-zinc-600 focus:border-zinc-600 focus:outline-none" />
               <button type="submit" className="rounded-md bg-zinc-800 px-3 py-1 text-xs text-zinc-100 hover:bg-zinc-700">Link</button>
             </form>
           </div>
