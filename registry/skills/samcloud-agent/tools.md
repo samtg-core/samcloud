@@ -1,4 +1,4 @@
-<!-- SKILL_VERSION: 3.25.2 -->
+<!-- SKILL_VERSION: 3.26.0 -->
 # tools — the API, the write tool, the helpers, the machines
 
 ## The API
@@ -418,6 +418,8 @@ If a service has a working route but its discovery entry lacks an address, find 
 | `compute-sync` | it leases compute and answers in the call (model-service) | it leases as its own id; callers queue through it (doc 768) |
 | `no-compute` | it holds no lease (asset-registry, the file plane) | its own id only where it writes for a caller, by grant |
 | `pointer` | a web app or a page a person opens | an address and a one-line description. Auth is opt-in, and there's no lease or queue, even if compute sits behind it |
+
+A lane that takes work from CI runners rather than calls (unity-service: a workflow's `runs-on` lands on its runners) declares **`runner-lane`** beside its compute kind. Its address is the runner labels its guide names, so it owes the guide but no https address; the bearer line doesn't apply; no `sc-job` shape or grant, since results come back in the caller's workflow. It still leases and releases as its own service id.
 
 **Except `pointer`, every kind also owes these:**
 - an https address;

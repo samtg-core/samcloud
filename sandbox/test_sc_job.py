@@ -549,7 +549,7 @@ CHK_LEASES = {"chk/good": ["chk/good"] * 25, "chk/open": ["user:9", "chk/open"],
               **{f"chk/{n}": [f"chk/{n}"] for n in ("forbid", "nodocs", "docs404", "redirdocs", "delfail", "badpoll",
                                                     "intjob", "pollpath", "hang", "hang2", "hang3", "drip", "notroute",
                                                     "slowhead", "del404")},
-              "chk/cut": ["chk/cut"] + ["user:82"] * 3, "chk/qonly": [("chk/qonly", "queued"), ("chk/qonly", "active")]}
+              "chk/cut": ["chk/cut"] + ["user:82"] * 3, "chk/lane": ["chk/lane"], "chk/lanebare": ["user:75"], "chk/qonly": [("chk/qonly", "queued"), ("chk/qonly", "active")]}
 
 
 def check_entries():
@@ -588,6 +588,8 @@ def check_entries():
             row("chk/hang2", docs_endpoint="/guide"), row("chk/hang3", docs_endpoint="/guide"),
             row("chk/notroute"), row("chk/cut"), row("chk/qonly"), row("hid/svc"), row("chk/slowhead"), row("chk/del404"),
             row("chk/ptr404", capabilities=["pointer"]),
+            row("chk/lane", capabilities=["compute-job", "runner-lane", "unity-editor"], external_url=None),
+            row("chk/lanebare", capabilities=["compute-job", "runner-lane"], external_url=None, docs_endpoint=None),
             {"id": None, "description": "an entry with no id"},
             {"id": "chk/oddtypes", "description": 5, "external_url": 7, "capabilities": "compute-job",
              "docs_endpoint": ["x"], "version": 3, "health_age_s": "x"}]
@@ -1436,6 +1438,18 @@ def main():
     check("check: a pointer with no address fails; no description is a note",
           r.returncode == 1 and pb.get("description", ("",))[0] == "note" and pb.get("address") == ("FAIL", "no external_url"),
           r.stdout)
+    before_c = len(S.checks)
+    r = run(["check", "chk/lane"], tmp)
+    ln = lines_of(r, "chk/lane")
+    check("check: a runner lane's address is its guide's runner labels, with no bearer line, submit or grant; own id stays",
+          r.returncode == 0 and ln.get("address", ("",))[0] == "PASS" and "runner labels" in ln["address"][1]
+          and ln.get("auth", ("",))[0] == "PASS" and "not applicable" in ln["auth"][1] and ln.get("own id", ("",))[0] == "PASS"
+          and "submit" not in ln and "grant" not in ln and "chk/lane  (4/4)" in r.stdout
+          and not S.checks[before_c:], (r.stdout, S.checks[before_c:]))
+    r = run(["check", "chk/lanebare"], tmp)
+    lb = lines_of(r, "chk/lanebare")
+    check("check: a runner lane with no guide fails its address, and leasing as a user fails own id",
+          r.returncode == 1 and lb.get("address", ("",))[0] == "FAIL" and lb.get("own id", ("",))[0] == "FAIL", r.stdout)
     r = run(["check", "chk/sync"], tmp)
     check("check: compute-sync is held to own id too",
           r.returncode == 1 and lines_of(r, "chk/sync").get("own id") == ("FAIL", "its newest lease lease_0 (released) is held as user:60"),
