@@ -1,4 +1,7 @@
-fastapi>=0.100.0
+# Below 0.142: from 0.142.0 FastAPI depends on opentelemetry-api and calls
+# get_logger(name, version, ...) positionally. opentelemetry-api 1.46.0 made
+# version keyword-only, so 0.142+ with 1.46 raises TypeError on every request.
+fastapi>=0.100.0,<0.142
 uvicorn>=0.20.0
 httpx>=0.24.0
 pytest>=7.0.0
