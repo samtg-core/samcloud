@@ -1,0 +1,3 @@
+## 2026-12-05 — The registry pins FastAPI below 0.142
+
+- **`registry/requirements.txt` now asks for `fastapi>=0.100.0,<0.142`.** From 0.142.0, FastAPI depends on `opentelemetry-api` and passes `version` to its `get_logger` positionally. `opentelemetry-api` 1.46.0 made that argument keyword-only, so a fresh install gets FastAPI 0.165.1 with 1.46.0, and every request raises `TypeError: get_logger() takes 1 positional argument`. Every `TestClient` test failed that way on a clean venv on 5 Dec (703 errors on main, `d35f738`). `deploy/Dockerfile.registry` installs from the same file, so a cache-cold image build would have failed every request too. 0.141.1 is the newest release that passes, and it does not pull in `opentelemetry-api`.
