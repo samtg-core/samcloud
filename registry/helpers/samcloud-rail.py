@@ -73,7 +73,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-RAIL_VERSION = "3.18.0"   # The plane is named from the serving plane's config, not a hostname.
+RAIL_VERSION = "3.19.0"   # A schedule firing is a turn that holds nothing (ticket 950).
 
 # ── config ───────────────────────────────────────────────────────────────────
 
