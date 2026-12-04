@@ -113,5 +113,6 @@ def rollover(lease_id, request, auth, *, require_manage, default_max_total, emit
     if not replay:
         emit('lease.rolled_over', result['lease_id'], {
             'lease_id':result['lease_id'], 'previous_id':lease_id,
-            'resource_id':result['resource_id'], 'memory_mb':result['memory_mb']})
+            'resource_id':result['resource_id'], 'service_id':previous['service_id'],
+            'memory_mb':result['memory_mb']})
     return result

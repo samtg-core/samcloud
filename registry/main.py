@@ -12614,7 +12614,8 @@ def _publish_lease_group(result):
     for lease, status in effects.releases:
         kind = {'cancelled': 'lease.cancelled', 'settled': 'lease.settled'}.get(
             status, 'lease.released')
-        payload = {'lease_id': lease['id'], 'resource_id': lease['resource_id']}
+        payload = {'lease_id': lease['id'], 'resource_id': lease['resource_id'],
+                   'service_id': lease.get('service_id')}
         db.audit(effects.actor, kind, lease['id'], payload)
         event_bus.emit(kind, lease['id'], payload)
     for event in effects.events:
@@ -12925,7 +12926,7 @@ def renew_lease(lease_id: str, req: LeaseRenew, auth: AuthContext = Depends(get_
               "extended_by_s": extended, "expires_at": new_expires.isoformat()})
     event_bus.emit("lease.renewed", lease_id,
                    {"lease_id": lease_id, "resource_id": lease["resource_id"],
-                    "extended_by_s": extended})
+                    "service_id": lease.get("service_id"), "extended_by_s": extended})
 
     # WHY, not just what. `extended_by_s: 0` has three causes and a caller cannot
     # tell them apart from the numbers: the ceiling bound us, the lease has no
@@ -12996,7 +12997,8 @@ def release_lease(lease_id: str, auth: AuthContext = Depends(get_auth)):
              {"resource_id": lease["resource_id"], "was": lease.get("status")})
 
     event_bus.emit(kind, lease_id,
-                   {"lease_id": lease_id, "resource_id": lease["resource_id"]})
+                   {"lease_id": lease_id, "resource_id": lease["resource_id"],
+                    "service_id": lease.get("service_id")})
     _publish_lease_moves(moves)
 
     res = db.query_one("SELECT * FROM resources WHERE id = ?", (lease["resource_id"],))

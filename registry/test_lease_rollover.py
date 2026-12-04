@@ -229,3 +229,19 @@ def test_failed_insert_rolls_back_predecessor_retirement(client, memory_resource
     assert db.query_one('SELECT status FROM leases WHERE id=?', (lease,))['status'] == 'active'
     assert db.query_one('SELECT COUNT(*) AS n FROM leases')['n'] == 1
     assert db.query_one('SELECT COUNT(*) AS n FROM lease_rollovers')['n'] == 0
+
+
+def test_rollover_event_names_the_service_and_its_predecessor(client, memory_resource, monkeypatch):
+    import main
+    assert client.post('/api/v1/services', json={
+        'device_id':'rollover-host', 'name':'lane', 'port':1,
+        'description':'test'}).status_code in (200, 201)
+    seen = []
+    monkeypatch.setattr(main.event_bus, 'emit',
+                        lambda kind, subject, payload, **kw: seen.append((kind, payload)))
+    lease = allocate(client, memory_resource, service_id='rollover-host/lane')
+    assert rotate(client, lease).status_code == 200
+    rolled = [p for k, p in seen if k == 'lease.rolled_over']
+    assert len(rolled) == 1
+    assert rolled[0]['previous_id'] == lease
+    assert rolled[0]['service_id'] == 'rollover-host/lane'
