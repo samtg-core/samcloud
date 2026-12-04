@@ -346,8 +346,16 @@ def reserve_in_transaction(conn, resource_id, req, agent_id, *, default_ttl,
             'code': 'exceeds_capacity', 'requested_mb': req.memory_mb, 'total_mb': total,
             'detail': f'{req.memory_mb} MB can never be granted on a {total} MB resource'})
     available = total - sum(r['memory_mb'] or 0 for r in active)
-    waiting = conn.execute("SELECT COUNT(*) FROM leases WHERE resource_id=? AND "
-                           "status='queued'", (resource_id,)).fetchone()[0]
+    # Waiters that order AHEAD of this request: same or higher priority (they
+    # arrived first). A lower-priority waiter is behind it in QUEUE_ORDER, so
+    # granting a request that fits does not pass it. Counting every waiter
+    # here queued a fitting normal request behind a low exclusive one, at
+    # position 1 with the bytes free, and nothing promoted it until a release
+    # (Obelisk, 4 Dec 2026: 12:34-15:28, ticket 1242).
+    rank = PRIORITY_RANK.get(req.priority or 'normal', 2)
+    waiting = sum(1 for (p,) in conn.execute(
+        "SELECT priority FROM leases WHERE resource_id=? AND status='queued'", (resource_id,))
+        if PRIORITY_RANK.get(p or 'normal', 2) <= rank)
     holder = next((r for r in active if r['exclusive']), None)
     refusal = None
     if holder is not None:

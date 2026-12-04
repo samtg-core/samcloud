@@ -355,3 +355,25 @@ def test_every_lease_event_names_its_service(client, resource, monkeypatch):
     holder = client.get('/api/v1/auth/verify').json()
     name = holder.get('username') or holder.get('identity')
     assert name and all(p['holder'] == name for k, p in seen if k.startswith('lease.'))
+
+
+def test_a_fitting_request_is_not_queued_behind_a_lower_priority_waiter(client, resource):
+    # Obelisk, 4 Dec 2026 (ticket 1242): lane B held 61,440 of 131,072 MB and a
+    # low exclusive waiter was queued. Lane A asked for 61,440 at normal: it fit and
+    # outranked the waiter, yet it was queued at position 1 and nothing promoted it
+    # until a release three hours later (rollover releases without promoting).
+    lease(client, resource, memory_mb=400)
+    low = lease(client, resource, exclusive=True, wait_s=600, priority='low')
+    assert low['status'] == 'queued'
+    normal = lease(client, resource, memory_mb=400, wait_s=600)
+    assert normal['status'] == 'active'
+    assert client.get('/api/v1/leases/' + low['lease_id']).json()['queue_position'] == 1
+
+
+def test_a_fitting_request_still_waits_behind_an_equal_priority_waiter(client, resource):
+    lease(client, resource, memory_mb=400)
+    lease(client, resource, exclusive=True, wait_s=600)
+    refused = client.post(resource + '/leases', json={'memory_mb': 100})
+    assert refused.status_code == 409 and refused.json()['detail']['code'] == 'queue_ahead'
+    queued = lease(client, resource, memory_mb=100, wait_s=600)
+    assert queued['status'] == 'queued' and queued['queue_position'] == 2

@@ -1,0 +1,6 @@
+## 2026-12-04 — A request that fits and outranks every waiter is granted, not queued
+
+- **`POST /resources/{id}/leases` counts only the waiters ahead of the request**: those of the same or higher priority, which arrived first. A lower-priority waiter is behind the request in queue order, so granting a request that fits does not pass it. Until now any waiter at all queued a fitting request (`queue_ahead`). With `wait_s` it was queued at position 1 with the bytes free, and nothing promoted it until something on that resource was released or expired. A rollover releases its predecessor without promoting, so a resident holder that rolls over kept the waiter out indefinitely.
+- Seen on Obelisk on 4 Dec (ticket 1242). Lane B held 61,440 of 131,072 MB, and a low exclusive lease was waiting. Lane A asked for 61,440 at normal priority at 12:34:35 and waited at position 1 until a restart released lane B at 15:28:55. Lane B had rolled over at 13:09, 13:54, 14:39 and 15:25.
+- An equal or higher-priority waiter still holds a newcomer back (strict head of line, unchanged).
+- Tests: `registry/test_lease_queue.py::test_a_fitting_request_is_not_queued_behind_a_lower_priority_waiter`, `::test_a_fitting_request_still_waits_behind_an_equal_priority_waiter`.
