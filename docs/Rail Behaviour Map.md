@@ -62,7 +62,7 @@ Known, by design:
 | `task.mentioned` | each @-mentioned identity that can read the project and is not the assignee or creator | yes | — |
 | `task.updated`: status done / cancelled | **the assignee** (not when the assignee is the actor) + project subscribers | no: the **close signal** | R `TestTaskClose`, H[11], L |
 | `task.updated`: other fields | the assignee + project subscribers (opt-in) | no | R `test_task_changes_reach_assignee_not_commenters` |
-| `schedule.fired` (rides `task_id`) | the assignee, else the task's creator | **P (parked)**: never delivered to a holder, because a recurring schedule would hold a task holder forever. Inbox and digest only; the row stays unread until someone reads it | H[13], L (24 fires, 0 deliveries) |
+| `schedule.fired` (rides `task_id`) | the assignee, else the task's creator | yes, with its own lifecycle: it **continues** into a live conversation on the thread; with none, it is **one one-shot turn** that holds nothing after it exits (resuming the thread's earlier conversation if there is one, fresh otherwise). Never a resident, and not counted against the one-shot cap. Until ticket 950 it was parked (24 fires, 0 deliveries) | H[13] |
 
 Self-assignment rings nobody, on tasks and tickets alike: a task or ticket you assign to yourself from an interactive session births no instance.
 
@@ -119,7 +119,7 @@ A session a person types into is a holder with a different transport. It registe
 | a comment on an object in a thread another conversation of mine is on | **no** | that conversation hears it; a person's pane does not get a holder's turns |
 | a comment on a thread I merely watch | **no**; inbox only | not addressed to this conversation; still readable on demand. Scoping is not deletion |
 | a mention, an assignment, or a reply on something I own, on a thread none of my conversations is on | **no**: it is a cold wake | holder-first: the rail births a holder on that thread. A live session is never the identity's catch-all, so "two live sessions, which one?" never arises |
-| `schedule.fired` on a task of mine | **yes**, through the first row: the task is in its creator's thread, and that conversation is on it | parked for holders (a recurring schedule would hold a resident forever); for a person it is the point of having a schedule |
+| `schedule.fired` on a task of mine | **yes**, through the first row: the task is in its creator's thread, and that conversation is on it | for a holder it is a one-shot turn when no conversation is on the thread (ticket 950); for a person it is the point of having a schedule |
 | `doc.published` (old rows) | **no** | inbox only |
 | `wake.*` | **no**: no such rows are written | see above |
 | a row already delivered to any conversation of mine | **no** | delivered is final; pair `?for_conversation` with `?undelivered=true` |

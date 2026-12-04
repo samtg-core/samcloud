@@ -1400,7 +1400,9 @@ def oneshot_prompt(key: str, rows: list, fresh: bool = False) -> str:
         root = _root_block(rows)               # a fresh one-off knows nothing: the work rides with it (3.11.2)
         if root:
             body = f"{root}\n\n{body}"
-    if _doc_rooted(key):
+    if _schedule_only(rows):
+        head = f"Scheduled work on {thread_ref(key)}. One turn: do what it asks, then finish"
+    elif _doc_rooted(key):
         head = f"Message on {thread_ref(key)}. One turn, then finish"
     else:
         head = f"Late message on resolved {thread_ref(key)}. One turn: reply if one is due, then finish"
@@ -1747,14 +1749,24 @@ OPEN_EVENTS = {"ticket.mentioned", "doc.mentioned", "task.mentioned",
 # information for the inbox, not a conversation to hold; the un-dry birthed
 # two doc holders on the assistant's seat to hear `doc.updated` (3.9.15).
 RESPONSE_EVENTS = {"ticket.commented", "doc.commented", "task.commented"}
-# Parked: a `schedule.fired` row rides its TASK (the
-# scheduler writes it with task_id), so under the owner rule it would birth a
-# task holder for the assignee and a recurring schedule would CONTINUE into
-# that holder forever — a resident that never closes. Until the schedule
-# primitive has its own lifecycle (continue if held, else one fresh one-shot
-# per firing — a design, not a fix), these rows are never delivered to a
-# holder: they stay in the inbox and the digest, where a human sees them.
-PARKED_EVENTS = {"schedule.fired", "doc.published"}
+# A schedule has its own lifecycle (ticket 950, task 1812). A `schedule.fired`
+# row rides its TASK (the scheduler writes it with task_id), so under the owner
+# rule it used to birth a task holder for the assignee, and a recurring
+# schedule then continued into that holder forever: a resident that never
+# closes. It was parked for that reason. Now a firing continues into a
+# conversation that holds the thread, and with none it is ONE one-shot turn on
+# the thread: the conversation answers and exits, and the binding is closed
+# when it does. A firing never births a resident and never resumes one as a
+# stream, and the one-shot cap that bounds a resolved thread's afterlife does
+# not count firings: a recurring schedule fires for as long as its task is open.
+SCHEDULE_EVENTS = {"schedule.fired"}
+# Parked: never delivered to a holder; they stay in the inbox and the digest.
+PARKED_EVENTS = {"doc.published"}
+
+
+def _schedule_only(rows: list) -> bool:
+    """Is this batch nothing but schedule firings?"""
+    return bool(rows) and all(str(r.get("event_type") or "") in SCHEDULE_EVENTS for r in rows)
 
 
 def _receiver_rows(rows: list, entry: dict, me: str) -> list:
@@ -1790,7 +1802,8 @@ def deliverable(key: str, rows: list, reg: dict, me: str) -> bool:
     looks (briefing, digest, subscriber); no holder is woken. Unkeyed rows
     (`wake.*` notices about seats) land in the lobby key and are never
     delivered — no plane event addresses the lobby; the registry never
-    emitted `agent.nudge`, and `schedule.fired` is keyed by task (parked)."""
+    emitted `agent.nudge`. A `schedule.fired` row opens like a mention, and
+    dispatch runs it as a one-shot unless a live conversation holds the thread."""
     entry = _resolve_entry(key, reg)
     # A sibling comment counts only for its pinned existing receiver.
     # Without that binding it stays inbox-only; it cannot birth a twin.
@@ -1856,8 +1869,8 @@ def deliverable(key: str, rows: list, reg: dict, me: str) -> bool:
     for r in others:                                                   # (b)
         et = str(r.get("event_type") or "")
         p = r.get("payload") or {}
-        if et in OPEN_EVENTS:
-            return True
+        if et in OPEN_EVENTS or et in SCHEDULE_EVENTS:
+            return True                # a firing is addressed to its assignee by the registry
         if me and p.get("assignee") == me and (et == "ticket.created" or (
                 et == "ticket.updated" and "assignee" in (p.get("changed") or ["assignee"]))):
             # an assignment opens a thread — unless the same row closes the
@@ -2243,6 +2256,18 @@ def _dispatch_batch(key: str, rows: list, reg: dict, defer_close: bool = False,
             if not plane or plane.get("state") != "closed":
                 post_binding(entry["key"], entry, "closed")
 
+    # A schedule firing with no live conversation on the thread is a one-shot
+    # (ticket 950): it is answered once and holds nothing. With no entry it
+    # starts fresh; with a closed one it resumes that conversation once, as a
+    # late message does, and the thread keeps its one history.
+    scheduled = _schedule_only(rows) and not (entry and holder_alive(entry))
+    if scheduled and entry is None:
+        entry = {"key": key, "sid": str(uuid.uuid4()), "holder": HOLDER, "born": now,
+                 "contract_v": RAIL_VERSION, "state": "closed", "oneshots": 0, "fresh": True}
+        reg[key] = entry
+        state = "closed"
+        log(f"{key}: a schedule fired with no conversation on the thread — one-shot, fresh session")
+
     # A mention (or assignment) on a RESOLVED object with no instance: the
     # rule delivers it, but a resident born now would hold a dead thread with
     # nothing left to close it — the un-dry backlog held five such mentions on
@@ -2257,7 +2282,7 @@ def _dispatch_batch(key: str, rows: list, reg: dict, defer_close: bool = False,
 
     # A closed thread's late messages → one-shot, bounded by a counter.
     if entry and state == "closed":
-        if _key_parts(key)[0] and _object_open(key):
+        if _key_parts(key)[0] and _object_open(key) and not scheduled:
             # the object is open (reopened, or the process simply ended): the
             # thread streams again, on the SAME conversation — a native resume
             # reconnects the client to its own log (resume whether closed
@@ -2265,7 +2290,7 @@ def _dispatch_batch(key: str, rows: list, reg: dict, defer_close: bool = False,
             entry["state"] = "open"
             state = "open"
         else:
-            if entry.get("oneshots", 0) >= ONESHOT_MAX and not _doc_rooted(key):
+            if not scheduled and entry.get("oneshots", 0) >= ONESHOT_MAX and not _doc_rooted(key):
                 # A doc answers every question once (3.11.2, doc 250 D10): a
                 # doc-rooted thread has no open work, so every message on it
                 # is a one-off by construction — the cap that bounds a resolved
@@ -2290,7 +2315,8 @@ def _dispatch_batch(key: str, rows: list, reg: dict, defer_close: bool = False,
                     return "idle"
                 mark_delivered([r["id"] for r in fresh], entry.get("sid", ""))
                 start_oneshot(key, entry, fresh, tid)
-                entry["oneshots"] = entry.get("oneshots", 0) + 1
+                if not scheduled:
+                    entry["oneshots"] = entry.get("oneshots", 0) + 1
             dispatch_counts[key] = len(fresh)
             return "oneshot"
 

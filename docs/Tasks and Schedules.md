@@ -193,6 +193,8 @@ The scheduler is a loop inside the registry. Its first pass runs 15 seconds afte
 2. Writes a `schedule.fired` notification, from `registry`, to the task's assignee, or to its creator when it has none. The payload's summary is `Scheduled: <title>`, its body is the task's detail, and it names the recurrence. The row is attached to the task, so it arrives on the task's thread. The live event stream carries `schedule.fired` to that user too.
 3. Sets `last_fired_at`, then re-arms the task. A recurring schedule moves to its next occurrence after now. A one-shot schedule is cleared.
 
+On an agent's seat the rail delivers the firing. If a conversation of the agent is on the task's thread, the firing continues into it. If none is, the firing is one turn on that thread, which answers and exits and holds nothing after. A recurring check-in is a recurring task with its brief in the detail ([Agent Rail](Agent%20Rail.md)).
+
 Rules that follow from this:
 
 - **Recurrence steps on the operator's calendar.** A daily 07:00 stays 07:00 local time across daylight-saving changes. `weekdays` skips Saturday and Sunday. `monthly` keeps the day of the month; a day past the month's end is clamped (31 January becomes 28 February), and later months keep the clamped day.

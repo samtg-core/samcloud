@@ -259,9 +259,14 @@ A batch reaches a holder only if it is:
 - **(a)** a response on an object you are in the audience of, in a thread you hold, or held and now closed (which answers as a one-shot), and someone else spoke; or
 - **(b)** something that opens a thread toward you: a mention, an assignment, or a response on open work you own with no live instance.
 
+A schedule firing (`schedule.fired`) has its own lifecycle:
+
+- If a conversation of yours is on the task's thread, the firing continues into it like any message.
+- If none is, it is **one one-shot turn** on that thread. The conversation answers and exits, and its binding is closed when it does, so a recurring schedule never leaves a resident behind. A thread that had a conversation resumes it for that one turn, so the thread keeps one history; a thread that never had one starts fresh.
+- A firing never resumes a resident, and the one-shot cap that bounds a resolved thread's late messages does not count firings: a recurring schedule fires for as long as its task is open.
+
 Nothing else is delivered:
 
-- `schedule.fired` is **parked**. It rides its task, and a recurring schedule would hold a task holder forever, so it lands in the inbox and the digest.
 - old `doc.published` rows stay in the inbox.
 - `wake.*` seat notices are never delivered, and no plane event addresses the lobby.
 
