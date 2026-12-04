@@ -351,7 +351,7 @@ When a holder stops renewing, the registry marks its lease `expired`. That is no
 
 ### Events
 
-The event stream carries `resource.registered`, `resource.stats` and `resource.deleted`, and `lease.granted`, `lease.queued`, `lease.renewed`, `lease.released`, `lease.cancelled`, `lease.settled`, `lease.expired`, `lease.wait_expired` and `lease.rolled_over`. A promoted waiter gets `lease.granted` with `promoted: true` and how long it waited. See [Event Bus](Event%20Bus.md).
+The event stream carries `resource.registered`, `resource.stats` and `resource.deleted`, and `lease.granted`, `lease.queued`, `lease.renewed`, `lease.released`, `lease.cancelled`, `lease.settled`, `lease.expired`, `lease.wait_expired` and `lease.rolled_over`. A promoted waiter gets `lease.granted` with `promoted: true` and how long it waited. Every lease event carries `lease_id`, `resource_id`, the lease's `service_id` (`null` when it named none) and `holder`, the username of the identity holding it. `lease.rolled_over` names the new lease and its `previous_id`; the predecessor gets no `lease.released` of its own. See [Event Bus](Event%20Bus.md).
 
 ## sc-lease
 

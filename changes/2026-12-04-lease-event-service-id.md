@@ -1,0 +1,5 @@
+## 2026-12-04 — Every lease event names its service and its holder
+
+- **`lease.renewed`, `lease.released`, `lease.cancelled`, `lease.settled` and `lease.rolled_over` now carry `service_id`**, as `lease.granted` and `lease.queued` already did. A reader of the event stream had only the lease ID after the grant, so compute-watch showed "Unattributed service · lease.renewed" (ticket 1235). The value is the lease row's own `service_id`, `null` when the lease named none. Group releases carry it too.
+- **Every lease event also carries `holder`**, the username of the identity that asked for the lease (its `agent_id` when the identity has no user row). On 4 Dec, 5,423 of the 9,972 leases in compute-watch's archive named no service, so the service alone left half of them unattributed. Visibility is unchanged: a lease event reaches whoever can see its resource, and the resource read already lists each lease's holder.
+- Tests: `registry/test_lease_queue.py::test_every_lease_event_names_its_service`, `registry/test_lease_rollover.py::test_rollover_event_names_the_service_and_its_predecessor`.

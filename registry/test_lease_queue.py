@@ -330,3 +330,28 @@ def test_wait_is_a_strict_boolean_and_false_is_absent(client, resource):
     # false is the same as not asking: a shared request over the bytes takes the legacy bounded wait.
     legacy = lease(client, resource, memory_mb=500, wait=False)
     assert legacy['status'] == 'queued' and legacy['wait_until'] is not None
+
+
+def test_every_lease_event_names_its_service(client, resource, monkeypatch):
+    """A reader of the event stream sees the service on a renewal, a release and a
+    cancellation, not only on the grant (ticket 1235: 'Unattributed service ·
+    lease.renewed' in compute-watch)."""
+    import main
+    assert client.post('/api/v1/services', json={
+        'device_id': 'admission-host', 'name': 'lane', 'port': 1,
+        'description': 'test'}).status_code in (200, 201)
+    seen = []
+    monkeypatch.setattr(main.event_bus, 'emit',
+                        lambda kind, subject, payload, **kw: seen.append((kind, payload)))
+    held = lease(client, resource, memory_mb=1000, ttl_seconds=300, service_id='admission-host/lane')
+    waiter = lease(client, resource, memory_mb=500, wait_s=600, service_id='admission-host/lane')
+    assert client.post('/api/v1/leases/' + held['lease_id'] + '/renew',
+                       json={'ttl_seconds': 600}).status_code == 200
+    assert client.delete('/api/v1/leases/' + waiter['lease_id']).json()['status'] == 'cancelled'
+    assert client.delete('/api/v1/leases/' + held['lease_id']).json()['status'] == 'released'
+    kinds = [k for k, _ in seen if k.startswith('lease.')]
+    assert kinds == ['lease.granted', 'lease.queued', 'lease.renewed', 'lease.cancelled', 'lease.released']
+    assert all(p['service_id'] == 'admission-host/lane' for k, p in seen if k.startswith('lease.'))
+    holder = client.get('/api/v1/auth/verify').json()
+    name = holder.get('username') or holder.get('identity')
+    assert name and all(p['holder'] == name for k, p in seen if k.startswith('lease.'))
