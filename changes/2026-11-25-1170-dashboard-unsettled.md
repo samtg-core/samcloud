@@ -1,0 +1,4 @@
+## 2026-11-25 — The resource dashboard shows a `hold` pool jammed by an unsettled lease
+
+- **`GET /resources/dashboard`** now returns `unsettled` and `unsettled_memory_mb` for each resource: the expired leases a `hold` resource still charges until their holder or an admin settles them. While one of those has waiters queued behind it, `health` is amber (red stays red) and `health_reason` says how much memory it holds and how many are waiting. On 25 Nov a model-service lease leaked when a model load failed. Obelisk's gpu-0 then read green for five hours with a 108 GB unsettled lease, an exclusive waiter and a tsplat capture queued behind it (#1170). The console's Resources card shows the reason.
+- The dashboard reaps expired leases before it counts, so a holder past its TTL is counted as expired and not as active.
