@@ -439,13 +439,13 @@ scene-render (`wafer-services/scene-render`, doc 750 §3) is the worked example.
 
 **A page on a `*.samtg.xyz` subdomain signs people in with samauth, not with a plane token.** samauth is the sign-in that the asset registry (`assets-wafer.samtg.xyz`), dgs and nerfstudio-api share. It's Google SSO over one user store, with its own groups and roles, and it's deliberately not tied to the plane. Its code is `samauth/` in `samtg-projects/asset-registry`. Never put a plane token in a browser.
 
-- **Sign-in for a tool that has no user store of its own: the handoff** (task 1382). It's how flowers-view `--sso` and tsplat sign in.
+- **Sign-in for a tool that has no user store of its own: the handoff.** It's how flowers-view `--sso` and tsplat sign in.
   1. The page sends the browser to `https://assets-wafer.samtg.xyz/auth/handoff?client=<name>&state=<s>`. The registry signs the person in if needed.
   2. The registry redirects to the client's registered https return URL with `?code=…&state=…`. The code is single-use and lasts 60 s.
   3. **The tool's server** posts `{"code": …}` to `/auth/handoff/redeem` with `Authorization: Bearer <client secret>`. It gets back `{user, groups}`, then keeps its own session. No token is minted for the person, and a static page needs a small server for this step.
   4. **Registering a client** is a line on wafer, not an API call: `<name> <https return url> <sha256 of secret>` in `~/.config/samcloud/assets-handoff-clients`, then a restart. claude-wafer-services adds it. Send it the sha256 only, and keep the secret `0600`.
-- **Tokens a person makes for scripts and agents** ([#1096](/tickets/1096)): named `tok_…`, for some apps or all (`*`), listed and revocable on `/auth/account/tokens`. An admin token can mint children. Each token acts with its account's full role until the role cap of [#1237](/tickets/1237) lands. **Headsets** sign in with the device code (RFC 8628) at `/device`.
-- **Plane tokens into samauth run one way** (#1088): samauth accepts a plane token for plane users it lists, as `<name>@samcloud`. The plane doesn't accept samauth tokens.
+- **Tokens a person makes for scripts and agents:** named `tok_…`, for some apps or all (`*`), listed and revocable on `/auth/account/tokens`. An admin token can mint children. Each token acts with its account's full role for now; a viewer-only cap is coming. **Headsets** sign in with the device code (RFC 8628) at `/device`.
+- **Plane tokens into samauth run one way:** samauth accepts a plane token for plane users it lists, as `<name>@samcloud`. The plane doesn't accept samauth tokens.
 - **Writing to the plane from such a tool:** the person's samauth sign-in gives no plane identity. Keep the tool's data in the tool, and let a seat or the service's own identity post to the plane, naming the people involved.
 
 ## Threads
