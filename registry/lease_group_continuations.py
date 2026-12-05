@@ -129,18 +129,18 @@ def continue_after_cleanup(db, group_id, request, actor, *, default_ttl, total_f
         successor = 'group_' + secrets.token_hex(12)
         intent = {**intent, 'request_key': request['request_key']}
         canonical = groups._json(intent)
-        conn.execute('INSERT INTO lease_groups(id,owner_id,request_key,intent_sha256,intent_json,'
-                     "phase,created_at,updated_at) VALUES (?,?,?,?,?,'admitted',?,?)",
+        conn.execute('INSERT INTO lease_groups(id,owner_id,request_key,intent_sha256,intent_json,model,'
+                     "phase,created_at,updated_at) VALUES (?,?,?,?,?,?,'admitted',?,?)",
                      (successor, group['owner_id'], request['request_key'],
-                      hashlib.sha256(canonical.encode()).hexdigest(), canonical, at, at))
+                      hashlib.sha256(canonical.encode()).hexdigest(), canonical, group['model'], at, at))
         for member, wanted, lease, _proof in checked:
             ident = 'lease_' + secrets.token_hex(8)
             expires = (now + timedelta(seconds=lease['ttl_s'])).isoformat()
-            conn.execute('INSERT INTO leases(id,resource_id,service_id,agent_id,memory_mb,exclusive,'
+            conn.execute('INSERT INTO leases(id,resource_id,service_id,agent_id,model,memory_mb,exclusive,'
                          'priority,status,granted_at,expires_at,created_at,max_total_s,ttl_s) '
-                         "VALUES (?,?,?,?,?,1,'normal','active',?,?,?,?,?)",
+                         "VALUES (?,?,?,?,?,?,1,'normal','active',?,?,?,?,?)",
                          (ident, lease['resource_id'], lease['service_id'], lease['agent_id'],
-                          lease['memory_mb'], at, expires, at, lease['max_total_s'], lease['ttl_s']))
+                          lease['model'], lease['memory_mb'], at, expires, at, lease['max_total_s'], lease['ttl_s']))
             conn.execute('INSERT INTO lease_group_members(group_id,ordinal,resource_id,lease_id) '
                          'VALUES (?,?,?,?)', (successor, member['ordinal'], member['resource_id'], ident))
             req = groups.MemberRequest(**{key: wanted[key] for key in

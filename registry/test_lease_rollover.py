@@ -34,7 +34,7 @@ def rotate(client, lease, key='persisted-rotation-1', ttl=3600):
 
 
 def test_full_resource_can_continue_without_second_allocation(client, memory_resource):
-    lease = allocate(client, memory_resource)
+    lease = allocate(client, memory_resource, model="test:lane-a")
     allocate(client, memory_resource, 200)
     ordinary = client.post(memory_resource+'/leases', json={'memory_mb':800, 'ttl_seconds':3600})
     assert ordinary.json()['status'] == 'queued'  # acquire-before-release cannot fit
@@ -43,6 +43,7 @@ def test_full_resource_can_continue_without_second_allocation(client, memory_res
     assert response.status_code == 200, response.text
     body = response.json()
     assert body['lease_id'] != lease and body['replaces_lease_id'] == lease
+    assert client.get('/api/v1/leases/'+body['lease_id']).json()['model'] == 'test:lane-a'
     assert body['memory_mb'] == 800 and body['status'] == 'active'
     assert db.query_one('SELECT status FROM leases WHERE id=?', (lease,))['status'] == 'released'
     assert db.query_one("SELECT SUM(memory_mb) AS n FROM leases WHERE status='active'")['n'] == before == 1000

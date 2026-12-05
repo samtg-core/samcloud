@@ -347,3 +347,14 @@ def test_concurrent_advance_after_promotion_never_duplicates_other_members(clien
         results = list(pool.map(send, range(8)))
     assert all(r.status_code == 200 and r.json()['phase'] == 'admitted' for r in results)
     assert db.query_one('SELECT COUNT(*) n FROM leases')['n'] == 4
+
+
+def test_model_labels_all_members_without_changing_pinned_group_intent(client, hosts):
+    request = intent(hosts)
+    result = client.post(ROOT, json={**request, 'model':'example:group'}).json()
+    assert len(result['members']) == 3
+    for member in result['members']:
+        assert client.get('/api/v1/leases/'+member['lease_id']).json()['model'] == 'example:group'
+    replay = client.post(ROOT, json=request).json()
+    assert replay['id'] == result['id']
+    assert replay['intent_sha256'] == result['intent_sha256']
