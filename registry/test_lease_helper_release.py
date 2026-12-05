@@ -107,6 +107,21 @@ def test_hold_ends_only_on_the_planes_own_404(tmp_path, gone):
     assert len(calls) == 4 and r.stderr.count('still holding') == 3 and 'hold ends' in r.stderr
 
 
+def test_hold_renews_before_its_first_beat(tmp_path):
+    # A 120 s default-TTL lease held with --every 120 expired before the first renewal (task 1852).
+    import time
+    started = time.monotonic()
+    r, calls = run(tmp_path, ['200 {}', '404 {"detail":"Lease L1 not found"}'], 'hold', 'L1', '--ttl', '30', '--every', '6')
+    assert r.returncode == 0, r.stderr
+    assert len(calls) == 2 and time.monotonic() - started < 11   # one beat, not two
+
+
+def test_hold_pulls_in_a_beat_that_reaches_the_ttl(tmp_path):
+    r, calls = run(tmp_path, ['200 {}', '404 {"detail":"Lease L1 not found"}'], 'hold', 'L1', '--ttl', '3', '--every', '120')
+    assert r.returncode == 0, r.stderr
+    assert 'renewing every 1s' in r.stderr and len(calls) == 2
+
+
 def test_acquire_still_has_no_time_limit(tmp_path):
     r, calls = run(tmp_path, ['200 {"id":"L1","status":"granted"}'], 'acquire', 'res/gpu-0', '--memory', '10')
     assert calls and '-m 60' not in calls[0]
