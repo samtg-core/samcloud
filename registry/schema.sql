@@ -450,6 +450,7 @@ CREATE TABLE IF NOT EXISTS leases (
     resource_id     TEXT NOT NULL REFERENCES resources(id),
     service_id      TEXT REFERENCES services(id),
     agent_id        TEXT,                  -- user/agent requesting
+    model           TEXT,                  -- exact offering, including its configured lane alias
 
     memory_mb       INTEGER,               -- amount of memory leased
     exclusive       INTEGER NOT NULL DEFAULT 0, -- 1 = exclusive (passthrough)
@@ -478,6 +479,7 @@ CREATE TABLE IF NOT EXISTS lease_rollovers (
 -- One durable operation spanning ordinary per-resource queues. No TTL on the
 -- group: member expiry does not prove that its provider stopped using memory.
 CREATE TABLE IF NOT EXISTS lease_groups (
+    model TEXT,
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,
     owner_id TEXT NOT NULL,

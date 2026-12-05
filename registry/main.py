@@ -1059,6 +1059,7 @@ class ResourceUpdate(StrictModel):
 
 
 class LeaseRequest(StrictModel):
+    model: Optional[str] = Field(default=None, min_length=1, max_length=180, pattern=r"^[A-Za-z0-9_@./:+ -]+$")
     service_id: Optional[str] = None
     memory_mb: Optional[int] = Field(default=None, strict=True, ge=0)
     exclusive: bool = False
@@ -1106,6 +1107,7 @@ class LeaseGroupMember(StrictModel):
 
 
 class LeaseGroupRequest(StrictModel):
+    model: Optional[str] = Field(default=None, min_length=1, max_length=180, pattern=r"^[A-Za-z0-9_@./:+ -]+$")
     request_key: str = Field(min_length=1, max_length=128)
     members: list[LeaseGroupMember] = Field(min_length=2, max_length=16)
 
@@ -9746,7 +9748,7 @@ def api_index():
                 "delete": {"method": "DELETE", "path": "/api/v1/resources/{id}", "auth": "scoped"},
             },
             "leases": {
-                "request": {"method": "POST", "path": "/api/v1/resources/{id}/leases", "auth": "scoped", "description": "The resource's device must be in your scope (device:<id>, or a group that holds it). Outside scope is 404, not 403: the resource does not exist from there. A service token sees the resources of its own service's device and leases them as that service (service_id defaults to it; another is 403). Request lease — 200 granted, 200 queued (status: queued, queue_position, wait_until), 409 refused. wait_s joins the queue instead of taking a 409 (held, exclusive-over-active, queue_ahead) and is how long you will wait; a shared request over the bytes queues without it, bounded by the registry default (3600 s). wait: true with no wait_s joins with no deadline (wait_until null): the row leaves the queue by promotion or by its own DELETE, never by the clock, and renew on it changes nothing. The queue is promoted in order (priority, then arrival) inside the transaction that frees the bytes; strict head of line, so a newcomer that would fit does not pass a waiter that does not (409 queue_ahead without wait_s). A request larger than the resource is 409 exceeds_capacity, never queued. memory_mb is optional/null or a strict non-negative integer; true, string numbers (such as \"100\"), fractions (such as 1.5) and negative values are 422. An unregistered service_id is 422 (omit it to lease as yourself). Other 409 detail.code values: invalid_existing_allocation (malformed active memory claim), invalid_resource_capacity (malformed declared capacity). A resource whose allocation_mode is exclusive grants an exclusive lease whether or not you ask for one, and at most one at a time"},
+                "request": {"method": "POST", "path": "/api/v1/resources/{id}/leases", "auth": "scoped", "description": "The resource's device must be in your scope (device:<id>, or a group that holds it). Outside scope is 404, not 403: the resource does not exist from there. A service token sees the resources of its own service's device and leases them as that service (service_id defaults to it; another is 403). Request lease — 200 granted, 200 queued (status: queued, queue_position, wait_until), 409 refused. wait_s joins the queue instead of taking a 409 (held, exclusive-over-active, queue_ahead) and is how long you will wait; a shared request over the bytes queues without it, bounded by the registry default (3600 s). wait: true with no wait_s joins with no deadline (wait_until null): the row leaves the queue by promotion or by its own DELETE, never by the clock, and renew on it changes nothing. The queue is promoted in order (priority, then arrival) inside the transaction that frees the bytes; strict head of line, so a newcomer that would fit does not pass a waiter that does not (409 queue_ahead without wait_s). A request larger than the resource is 409 exceeds_capacity, never queued. memory_mb is optional/null or a strict non-negative integer; true, string numbers (such as \"100\"), fractions (such as 1.5) and negative values are 422. The optional model names the exact offering or lane alias in lease readbacks and events. An unregistered service_id is 422 (omit it to lease as yourself). Other 409 detail.code values: invalid_existing_allocation (malformed active memory claim), invalid_resource_capacity (malformed declared capacity). A resource whose allocation_mode is exclusive grants an exclusive lease whether or not you ask for one, and at most one at a time"},
                 "release": {"method": "DELETE", "path": "/api/v1/leases/{id}", "auth": "any", "description": "Holder or admin. Releasing commits together with the promotion of the waiters that now fit; the response names them (promoted) and each promotion publishes lease.granted with promoted:true. A queued request released by its requester leaves the queue as status cancelled On a hold resource the same call on an expired holder is the settlement (status: settled, event lease.settled) and the queue moves then. The release reaps first, inside its transaction: a waiter past its deadline is never resurrected by it."},
                 "get": {"method": "GET", "path": "/api/v1/leases/{id}", "auth": "scoped", "description": "One lease with its live queue_position while queued; hidden (404) outside the scope of its resource's device. status is one of active, queued, expired (expiry_reason ttl_expired: the holder stopped renewing, not proof its processes exited; wait_expired: a waiter ran out of wait), released (a holder gave it back), cancelled (a waiter left). Re-read after a lost reply: the row is the truth, and a repeated DELETE is idempotent"},
                 "wait": {"method": "GET", "path": "/api/v1/leases/{id}/wait?timeout_s=30", "auth": "scoped", "description": "Long-poll a queued lease: answers when it leaves the queue (active, expired, released) or after timeout_s (max 120) with the row as it is then and waiting:true. One request worker per waiter — for a few shell clients per host, not a fleet of pollers. The served helper `sc-lease acquire` wraps request + wait"},
@@ -12311,9 +12313,11 @@ def _emit_lease(kind: str, lease_id: str, payload: dict) -> None:
     event reaches whoever can see its resource, and the resource read already
     lists each lease's holder."""
     row = db.query_one(
-        "SELECT l.agent_id, u.username FROM leases l "
+        "SELECT l.agent_id, l.model, u.username FROM leases l "
         "LEFT JOIN users u ON l.agent_id = 'user:' || u.id WHERE l.id = ?", (lease_id,))
     holder = (row.get("username") or row.get("agent_id")) if row else None
+    if row and row["model"]:
+        payload = {**payload, "model": row["model"]}
     event_bus.emit(kind, lease_id, {**payload, "holder": holder})
 
 
@@ -12685,7 +12689,8 @@ def create_lease_group(req: LeaseGroupRequest, auth: AuthContext = Depends(get_a
     for member in req.members:
         _require_visible_resource(auth, member.resource_id)
     return _publish_lease_group(lease_groups.create(
-        db, req.model_dump(), auth.owner_id, default_ttl=EXCLUSIVE_DEFAULT_TTL_S,
+        db, req.model_dump(exclude={"model"}), auth.owner_id, model=req.model,
+        default_ttl=EXCLUSIVE_DEFAULT_TTL_S,
         total_floor=LEASE_MAX_TOTAL_S, total_hard=LEASE_MAX_TOTAL_HARD_S))
 
 

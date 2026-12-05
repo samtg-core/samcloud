@@ -293,6 +293,12 @@ def _migrate(conn):
     # unbounded. NULL means "use the registry default", which is what every row
     # granted before this column says.
     lease_columns = {row["name"] for row in conn.execute("PRAGMA table_info(leases)").fetchall()}
+    if 'model' not in {r['name'] for r in conn.execute('PRAGMA table_info(lease_groups)')}:
+        conn.execute('ALTER TABLE lease_groups ADD COLUMN model TEXT')
+        conn.commit()
+    if "model" not in lease_columns:
+        conn.execute("ALTER TABLE leases ADD COLUMN model TEXT")
+        conn.commit()
     if "max_total_s" not in lease_columns:
         conn.execute("ALTER TABLE leases ADD COLUMN max_total_s INTEGER")
         conn.commit()

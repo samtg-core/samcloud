@@ -43,6 +43,7 @@ class MemberRequest:
     memory_mb: int | None
     ttl_seconds: int
     max_total_s: int | None
+    model: str | None = None
     exclusive: bool = True
     priority: str = 'normal'
     wait: bool = True
@@ -193,7 +194,7 @@ def _advance(conn, group_id, effects, *, default_ttl, total_floor, total_hard):
         first = _members(conn, group_id)[0]
         if member['ordinal'] and (_lease(conn, first) or {}).get('status') != 'active':
             break
-        req = MemberRequest(**{key: intent['members'][member['ordinal']][key]
+        req = MemberRequest(model=group["model"], **{key: intent['members'][member['ordinal']][key]
                                for key in ('service_id', 'memory_mb', 'ttl_seconds', 'max_total_s')})
         body, metadata = reserve_in_transaction(
             conn, member['resource_id'], req, group['owner_id'], default_ttl=default_ttl,
@@ -243,7 +244,7 @@ def _view(conn, group_id):
                 (group_id,)).fetchone()[0]}
 
 
-def create(db, intent, owner_id, *, default_ttl, total_floor, total_hard):
+def create(db, intent, owner_id, *, model=None, default_ttl, total_floor, total_hard):
     effects = Effects(owner_id)
     canonical = _json(intent)
     digest = hashlib.sha256(canonical.encode()).hexdigest()
@@ -260,9 +261,9 @@ def create(db, intent, owner_id, *, default_ttl, total_floor, total_hard):
         _refresh(conn, effects, default_ttl)
         group_id = 'group_' + secrets.token_hex(12)
         at = _now()
-        conn.execute('INSERT INTO lease_groups(id,owner_id,request_key,intent_sha256,intent_json,'
-                     "phase,created_at,updated_at) VALUES (?,?,?,?,?,'pending',?,?)",
-                     (group_id, owner_id, intent['request_key'], digest, canonical, at, at))
+        conn.execute('INSERT INTO lease_groups(id,owner_id,request_key,intent_sha256,intent_json,model,'
+                     "phase,created_at,updated_at) VALUES (?,?,?,?,?,?,'pending',?,?)",
+                     (group_id, owner_id, intent['request_key'], digest, canonical, model, at, at))
         for ordinal, member in enumerate(intent['members']):
             conn.execute('INSERT INTO lease_group_members(group_id,ordinal,resource_id) VALUES (?,?,?)',
                          (group_id, ordinal, member['resource_id']))
@@ -329,7 +330,7 @@ def member_authority(db, group_id, lease_id, actor, *, default_ttl):
         # A corrupt/mismatched link cannot expose a different resource's lease.
         lease_view = None
         if identity_matches:
-            fields = ('id', 'resource_id', 'agent_id', 'service_id', 'memory_mb',
+            fields = ('id', 'resource_id', 'agent_id', 'service_id', 'model', 'memory_mb',
                       'priority', 'status', 'granted_at', 'expires_at',
                       'released_at', 'settled_at', 'ttl_s', 'max_total_s')
             lease_view = {name: lease[name] for name in fields}

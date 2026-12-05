@@ -72,7 +72,7 @@ def occupying(conn, resource):
 def unsettled_view(rows) -> list:
     """Expired holders nobody has settled, for the resource view: what blocks a
     `hold` pool, and who has to reconcile it."""
-    return [{'lease_id': r['id'], 'service_id': r.get('service_id'), 'agent_id': r.get('agent_id'),
+    return [{'lease_id': r['id'], **({'model': r['model']} if r.get('model') else {}), 'service_id': r.get('service_id'), 'agent_id': r.get('agent_id'),
              'memory_mb': r.get('memory_mb'), 'exclusive': bool(r.get('exclusive')),
              'expired_at': r.get('expires_at')}
             for r in (dict(x) for x in rows)
@@ -182,7 +182,7 @@ def queue_view(rows) -> list:
     waiting = [dict(r) for r in rows if r['status'] == 'queued']
     waiting.sort(key=lambda r: (PRIORITY_RANK.get(r.get('priority') or 'normal', 2),
                                 r.get('created_at') or '', r['id']))
-    return [{'lease_id': r['id'], 'position': i, 'service_id': r.get('service_id'),
+    return [{'lease_id': r['id'], **({'model': r['model']} if r.get('model') else {}), 'position': i, 'service_id': r.get('service_id'),
              'agent_id': r.get('agent_id'), 'memory_mb': r.get('memory_mb'),
              'exclusive': bool(r.get('exclusive')), 'priority': r.get('priority'),
              'queued_at': r.get('created_at'), 'wait_until': r.get('expires_at')}
@@ -382,11 +382,11 @@ def reserve_in_transaction(conn, resource_id, req, agent_id, *, default_ttl,
             raise refusal
         wait_until = None if indefinite else (now_dt + timedelta(seconds=wait_s)).isoformat()
         position = waiting + 1
-        conn.execute('INSERT INTO leases (id,resource_id,service_id,agent_id,memory_mb,'
+        conn.execute('INSERT INTO leases (id,resource_id,service_id,agent_id,model,memory_mb,'
                      'exclusive,priority,status,queue_position,created_at,expires_at,'
                      'ttl_s,max_total_s) '
-                     "VALUES (?,?,?,?,?,?,?,'queued',?,?,?,?,?)",
-                     (lease_id, resource_id, req.service_id, agent_id, req.memory_mb,
+                     "VALUES (?,?,?,?,?,?,?,?,'queued',?,?,?,?,?)",
+                     (lease_id, resource_id, req.service_id, agent_id, req.model, req.memory_mb,
                       int(exclusive), req.priority, position, now, wait_until,
                       duration, max_total))
         _renumber(conn, resource_id)
@@ -401,11 +401,11 @@ def reserve_in_transaction(conn, resource_id, req, agent_id, *, default_ttl,
         duration = default_ttl
     expires = (now_dt + timedelta(seconds=duration)).isoformat() if duration else None
     try:
-        conn.execute('INSERT INTO leases (id,resource_id,service_id,agent_id,memory_mb,'
+        conn.execute('INSERT INTO leases (id,resource_id,service_id,agent_id,model,memory_mb,'
                      'exclusive,priority,status,granted_at,expires_at,created_at,'
                      'max_total_s,ttl_s) '
-                     "VALUES (?,?,?,?,?,?,?,'active',?,?,?,?,?)",
-                     (lease_id, resource_id, req.service_id, agent_id, req.memory_mb,
+                     "VALUES (?,?,?,?,?,?,?,?,'active',?,?,?,?,?)",
+                     (lease_id, resource_id, req.service_id, agent_id, req.model, req.memory_mb,
                       int(exclusive), req.priority, now, expires, now, max_total,
                       duration))
     except sqlite3.IntegrityError as exc:

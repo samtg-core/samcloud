@@ -96,11 +96,11 @@ def rollover(lease_id, request, auth, *, require_manage, default_max_total, emit
             conn.execute("UPDATE leases SET status='released',released_at=? WHERE id=?",
                          (now.isoformat(), lease_id))
             conn.execute('''INSERT INTO leases
-                (id,resource_id,service_id,agent_id,memory_mb,exclusive,priority,status,
+                (id,resource_id,service_id,agent_id,model,memory_mb,exclusive,priority,status,
                  granted_at,expires_at,created_at,max_total_s)
-                VALUES (?,?,?,?,?,0,?,'active',?,?,?,?)''',
+                VALUES (?,?,?,?,?,?,0,?,'active',?,?,?,?)''',
                 (next_id,previous['resource_id'],previous['service_id'],previous['agent_id'],
-                 previous['memory_mb'],previous['priority'],now.isoformat(),expires_at,
+                 previous['model'],previous['memory_mb'],previous['priority'],now.isoformat(),expires_at,
                  now.isoformat(),maximum))
             conn.execute('INSERT INTO lease_rollovers VALUES(?,?,?,?,?,?)',
                          (lease_id,next_id,key_hash,request.ttl_seconds,auth.owner_id,now.isoformat()))

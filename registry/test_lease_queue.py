@@ -387,3 +387,19 @@ def test_every_lease_event_names_its_service(client, resource, monkeypatch):
     holder = client.get('/api/v1/auth/verify').json()
     name = holder.get('username') or holder.get('identity')
     assert name and all(p['holder'] == name for k, p in seen if k.startswith('lease.'))
+
+
+def test_model_follows_waiter_through_promotion_and_release(client, resource, monkeypatch):
+    import main
+    events = []
+    monkeypatch.setattr(main.event_bus, 'emit', lambda kind, ident, payload, *args:
+                        events.append((kind, ident, payload)))
+    first = lease(client, resource, memory_mb=900, model='example:lane-a')
+    second = lease(client, resource, memory_mb=900, model='example:lane-b', wait=True)
+    assert client.get(resource).json()['queue'][0]['model'] == 'example:lane-b'
+    for entry in (first, second):
+        assert client.delete('/api/v1/leases/' + entry['lease_id']).status_code == 200
+    assert [(kind, data['model']) for kind, ident, data in events
+            if ident == second['lease_id']] == [
+        ('lease.queued', 'example:lane-b'), ('lease.granted', 'example:lane-b'),
+        ('lease.released', 'example:lane-b')]

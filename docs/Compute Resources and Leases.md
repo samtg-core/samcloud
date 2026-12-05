@@ -420,3 +420,5 @@ as ordinary lease admission. An expired queued wait or a legacy expired row
 without `ttl_expired` does not charge HOLD capacity and does not block this
 transfer. Active leases and expired, unsettled `ttl_expired` leases still do.
 Historical rows are preserved unchanged.
+
+A model-service gateway can include `model` on an ordinary lease request. It identifies the exact offering, including its configured lane alias. The field follows the lease through promotion and rollover and appears in lease events. The gateway holds the lease. Its journal records which seats call that offering.
