@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LEASE_VERSION: 1.3.1
+# LEASE_VERSION: 1.3.2
 # Served as GET /api/v1/helpers/lease. Install from the plane you lease on:
 #   curl -s -H @"$HOME/.samcloud/__TOKEN_HDR__" __API__/helpers/lease > ~/.local/bin/sc-lease && chmod +x ~/.local/bin/sc-lease
 # sc-lease — the compute queue client. Acquire a lease on a registered resource
@@ -183,9 +183,17 @@ print(json.dumps(d))' "$memory" "$exclusive" "$ttl" "$maxtotal" "$wait_s" "$serv
   esac ;;
 hold)
   # A renew with no answer (the plane restarting) is retried at the next beat, not the end of the hold.
+  # The first renewal goes out at once: an exclusive lease that named no TTL is granted 120 s,
+  # so a hold that slept a full beat first could arrive after its lease had already expired
+  # (5 Dec, task 1852). A beat that reaches the TTL is pulled in to a third of it.
   ttl="${ttl:-1800}"; every="${every:-$(( ttl / 3 > 0 ? ttl / 3 : 1 ))}"; soft=1
+  if [ "$every" -gt $(( ttl / 2 )) ]; then
+    say "--every $every would let a --ttl $ttl lease lapse between renewals; renewing every $(( ttl / 3 > 0 ? ttl / 3 : 1 ))s"
+    every=$(( ttl / 3 > 0 ? ttl / 3 : 1 ))
+  fi
+  first=1
   while :; do
-    sleep "$every"
+    [ -n "$first" ] || sleep "$every"; first=""
     call POST "/leases/$target/renew" "{\"ttl_seconds\": $ttl}"
     case "$code" in
       2*) [ "$(field reason)" = "ttl_below_granted" ] && say "renewal extends nothing: --ttl $ttl is below the grant" ;;
