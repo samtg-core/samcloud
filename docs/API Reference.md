@@ -185,7 +185,8 @@ Some actions: `device.register`, `device.activated`, `device.deleted`, `service.
 | GET | `/api/v1/groups/{group_id}/devices` | viewer | The group's devices |
 | POST | `/api/v1/groups/{group_id}/devices` | editor | `{device_id}`: a device you manage joins the group |
 | DELETE | `/api/v1/groups/{group_id}/devices/{device_id}` | owner | Remove a device from the group |
-| POST | `/api/v1/groups/{group_id}/services` | editor | `{service_id}`: a service you can change joins the group |
+| POST | `/api/v1/groups/{group_id}/services` | editor | `{service_id, role?}`: a service you can change joins the group, as `viewer` unless `role` is `editor` (which needs the group's owner) |
+| PATCH | `/api/v1/groups/{group_id}/services/{service_id}` | owner | `{role}`: `viewer` or `editor`, the service token's role in the group |
 | DELETE | `/api/v1/groups/{group_id}/services/{service_id}` | owner | Remove a service from the group |
 | GET | `/api/v1/admin/scope/unscoped` | admin | Anything that still has no group; empty unless a row was written around the API |
 

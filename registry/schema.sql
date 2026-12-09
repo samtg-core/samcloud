@@ -387,6 +387,7 @@ CREATE TABLE IF NOT EXISTS group_services (
     group_id    TEXT NOT NULL REFERENCES groups(id),
     service_id  TEXT NOT NULL REFERENCES services(id),
     added_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    role        TEXT NOT NULL DEFAULT 'viewer',   -- a service token's role in the group (doc 752 §6 step 3)
     PRIMARY KEY (group_id, service_id)
 );
 

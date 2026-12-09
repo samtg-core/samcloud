@@ -2,6 +2,14 @@
 
 What each release changed.
 
+## 2026-12-09 — A service token is a viewer of its groups unless promoted
+
+- **A service token's groups now come from `group_services`, each with a role** (doc 752 §6 step 3, task 1763). It used to be an editor of every group that held its device, so any service could create records in `core`, or in any group its host was in, with nobody named. It is now a `viewer` there. A viewer reads and comments, and creates or changes nothing. Device tokens are unchanged.
+- **The migration seeds a `viewer` row** for every service in every group that holds its device, once, when `group_services.role` is added on a live database. The counts go to the audit log (`group_services.role`). Over the 30 days before this, every write by a service identity was a lease, an upload on a caller's grant, or a comment. None of those needs editor.
+- **Promoting:** `POST /groups/{id}/services {service_id, role}` and `PATCH /groups/{id}/services/{service_id} {role}` take `viewer` or `editor`. `editor` needs the group's owner or the admin. `GET /groups/{id}` lists each service's `group_role`.
+- **Devices bring their services:** a device joining a group adds its services as viewers, and leaving removes those viewer rows. A granted `editor` stays until an owner removes it.
+- Test: `registry/test_service_group_roles.py`.
+
 ## 2026-12-03 — Listener 2.10.0: a seat's domain skill is served from its page
 
 - **A seat's own working skill is kept as its page says.** Hermes's domain skills (`producing`, `obelisk-tools`, `samcloud-dev`, `visual-development`) carry no version stamp, so 2.9.0's guard left them out and the runtime went on patching them. A seat now names a page per skill in `wake.env` (`RAIL_DOMAIN_SKILLS="producing=doc:1107"`, `RAIL_DOMAIN_SKILLS_DIR`). The page body is `SKILL.md`, and each active child page titled `<name>.md` is that file beside it (task 1798).

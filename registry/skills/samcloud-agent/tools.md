@@ -1,4 +1,4 @@
-<!-- SKILL_VERSION: 3.27.0 -->
+<!-- SKILL_VERSION: 3.28.0 -->
 # tools — the API, the write tool, the helpers, the machines
 
 ## The API
@@ -388,7 +388,7 @@ curl -s -H @"$HOME/.samcloud/token.hdr" -H 'Content-Type: application/json' \
 - **The reply carries the service's own token,** `service_token`. Keep it like your own token (a `0600` file, never in a command line). The service uses it to report health, `POST /services/{id}/health`, every few minutes. That keeps it `online` in `GET /services`. `guide_url` is its operations page, `GET /services/{id}/guide`, read with the same token.
 - **Name the `subdomain` when you register.** `PATCH /services/{id}` can't add one or change the device. To move a service, register it again on the right device, switch the health reports to the new token, then `DELETE /services/{old id}`.
 - **Before you share the URL,** call it from outside with no token: every route that needs sign-in answers `401`.
-- **Who sees it:** the groups that hold its device.
+- **Who sees it:** the groups that hold its device. **Its token is a viewer there:** it reads and comments, and creates nothing. Results it writes for a caller go through the caller's grant. A group's owner can make it an editor where it really has to write (`PATCH /groups/{id}/services/{service_id} {"role": "editor"}`).
 - **Write for callers who read nothing else.** "The standard", below, says what the entry and the guide hold. A caller who has to guess a step will get it wrong.
 - When a service takes compute for its callers, `queue.md` has what it owes the queue.
 

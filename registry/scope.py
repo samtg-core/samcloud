@@ -4,8 +4,10 @@ One predicate for the work plane: every ticket, doc, project (and its tasks) and
 file is in exactly one group; what an identity can see is the union of its
 groups; what it can do in a group is its role there — viewer reads and answers,
 editor creates and changes, owner manages people. The plane's admin is owner of
-every group. A device or service token belongs to the groups that hold its
-device, as an editor of them. Delivery follows the object: a notification row
+every group. A device token belongs to the groups that hold its device, as an
+editor of them. A service token belongs to the groups that list it in
+`group_services`, with the role that row gives (`viewer` unless promoted; doc 752
+§6 step 3). Delivery follows the object: a notification row
 is written only to an identity that can read the object it is about.
 
 `main.py` keeps the routes; this module answers "may this identity do this to
@@ -71,12 +73,20 @@ def _device_groups(device_id: str) -> list:
         "SELECT group_id FROM group_devices WHERE device_id = ? ORDER BY rowid", (device_id,))]
 
 
+def _service_groups(service_id: str) -> dict:
+    """group id → role for a service (`<device>/<name>`): its `group_services` rows. A service used to be an
+    editor of every group holding its device; now each row carries its role, `viewer` by default."""
+    return {r["group_id"]: normalise_role(r["role"]) for r in db.query(
+        "SELECT group_id, role FROM group_services WHERE service_id = ? ORDER BY rowid", (service_id,))}
+
+
 def memberships(auth) -> Optional[dict]:
     """group id → role for a bearer; None for the admin (owner of every group).
 
     A user: its membership rows, plus `group:<g>` scopes on the token that have
-    no row (a legacy invite) as viewer. A device or service token: the groups
-    that hold its device, as editor. `device:`/`services:` scopes name no group."""
+    no row (a legacy invite) as viewer. A device token: the groups that hold its
+    device, as editor. A service token: its `group_services` rows, with their
+    roles. `device:`/`services:` scopes name no group."""
     if auth.is_admin():
         return None
     # A read-only request (GET, HEAD) changes no membership, so the answer is
@@ -102,9 +112,10 @@ def _memberships_uncached(auth) -> dict:
         uid = row["id"] if row else None
     if uid is not None:
         out.update(memberships_of_user(uid))
+    elif "/" in (auth.owner_id or ""):
+        out.update(_service_groups(auth.owner_id))
     else:
-        device_id = (auth.owner_id or "").split("/", 1)[0]
-        for g in _device_groups(device_id):
+        for g in _device_groups(auth.owner_id or ""):
             out.setdefault(g, "editor")
     for s in auth.scopes:
         if s.startswith("group:") and _group_exists(s.split(":", 1)[1]):
@@ -164,11 +175,11 @@ def default_group(auth, assignee: Optional[str] = None) -> Optional[str]:
 
 def memberships_of_username(username: str) -> Optional[dict]:
     """group id → role for a username; None for an admin; {} for an unknown name
-    or a machine identity (`<device>/<service>` → the groups holding its device)."""
+    or a service (`<device>/<service>` → its `group_services` rows, with their roles)."""
     row = db.query_one("SELECT id, role, scopes FROM users WHERE username = ?", (username,))
     if not row:
         if "/" in (username or ""):
-            return {g: "editor" for g in _device_groups(username.split("/", 1)[0])}
+            return _service_groups(username)
         return {}
     if (row.get("role") or "") == "admin":
         return None
