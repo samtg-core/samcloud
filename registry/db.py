@@ -502,6 +502,22 @@ def _migrate(conn):
         conn.execute("ALTER TABLE groups ADD COLUMN doc_id INTEGER")   # the working doc (scope v1, train 2)
     if gcols and "archived_at" not in gcols:
         conn.execute("ALTER TABLE groups ADD COLUMN archived_at TEXT")   # #1182: finished work leaves default views
+    # Doc 752 §6 step 3: a service token's groups come from group_services, each with a role. A service token
+    # used to be an editor of every group holding its device, so any one could write into `core` unattributed.
+    # When the column first arrives, every service gets a `viewer` row in each group that holds its device, so
+    # it keeps reading what it read; the admin or a group owner promotes where a write is really needed. Seeded
+    # once, with the column: a row an owner removes later is not put back on the next start.
+    sgcols = {row["name"] for row in conn.execute("PRAGMA table_info(group_services)").fetchall()}
+    if sgcols and "role" not in sgcols:
+        conn.execute("ALTER TABLE group_services ADD COLUMN role TEXT NOT NULL DEFAULT 'viewer'")
+        before = conn.execute("SELECT COUNT(*) AS c FROM group_services").fetchone()["c"]
+        conn.execute("INSERT OR IGNORE INTO group_services (group_id, service_id, role) "
+                     "SELECT gd.group_id, s.id, 'viewer' FROM services s "
+                     "JOIN group_devices gd ON gd.device_id = s.device_id")
+        after = conn.execute("SELECT COUNT(*) AS c FROM group_services").fetchone()["c"]
+        conn.execute("INSERT INTO audit_log (actor, action, target, detail) VALUES (?, ?, ?, ?)",
+                     ("system:migration", "group_services.role", "group_services",
+                      json.dumps({"rows_before": before, "seeded_viewer": after - before})))
     admins = {r["username"] for r in conn.execute("SELECT username FROM users WHERE role = 'admin'").fetchall()}
     first_group = {}
     for r in conn.execute("SELECT u.username, gm.group_id FROM group_members gm "

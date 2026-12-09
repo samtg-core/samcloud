@@ -1686,6 +1686,11 @@ class GroupUpdate(StrictModel):
 
 class GroupServiceAdd(StrictModel):
     service_id: str
+    role: Optional[str] = None      # viewer (default) or editor: the service token's role in the group (doc 752 §6)
+
+
+class GroupServiceRole(StrictModel):
+    role: str
 
 
 class GroupMemberAdd(StrictModel):
@@ -9731,7 +9736,7 @@ def api_index():
                 "update": {"method": "PATCH", "path": "/api/v1/groups/{id}", "auth": "owner", "description": "name, description, route_path, doc_id (the working doc; 0 clears), archived (true archives a finished group, false restores; 409 while it holds devices or services, has open tickets or tasks, or is core/samcloud-contributors). An archived group's records leave default ticket, task, doc, project, search, feed and view lists and stay readable by id, by ?group_scope and with ?include_archived=true"},
                 "members": {"method": "POST", "path": "/api/v1/groups/{id}/members", "auth": "owner", "description": "{user_id, role: viewer|editor|owner}; PATCH/DELETE /groups/{id}/members/{uid}"},
                 "devices": {"method": "POST", "path": "/api/v1/groups/{id}/devices", "auth": "editor", "description": "{device_id} — a device you manage joins the group; DELETE by an owner"},
-                "services": {"method": "POST", "path": "/api/v1/groups/{id}/services", "auth": "editor", "description": "{service_id} — a service you can change joins the group; DELETE by an owner"},
+                "services": {"method": "POST", "path": "/api/v1/groups/{id}/services", "auth": "editor", "description": "{service_id, role?} — a service you can change joins the group, as viewer unless role is editor (owner only); PATCH /groups/{id}/services/{service_id} {role} by an owner; DELETE by an owner"},
                 "member_update": {"method": "PATCH", "path": "/api/v1/groups/{id}/members/{user_id}", "auth": "owner", "description": "{role}"},
                 "member_remove": {"method": "DELETE", "path": "/api/v1/groups/{id}/members/{user_id}", "auth": "owner"},
                 "device_remove": {"method": "DELETE", "path": "/api/v1/groups/{id}/devices/{device_id}", "auth": "owner"},
@@ -13289,7 +13294,7 @@ def get_group(group_id: str, auth: AuthContext = Depends(get_auth)):
             raise HTTPException(404, f"Group {group_id} not found")   # hidden outside scope (doc 261, decision 4)
 
     services = db.query("""
-        SELECT s.* FROM group_services gs
+        SELECT s.*, gs.role AS group_role FROM group_services gs
         JOIN services s ON s.id = gs.service_id
         WHERE gs.group_id = ?
         ORDER BY s.device_id, s.name
@@ -13381,7 +13386,7 @@ def update_group(group_id: str, req: GroupUpdate, auth: AuthContext = Depends(ge
 
 @app.post("/api/v1/groups/{group_id}/services")
 def add_group_service(group_id: str, req: GroupServiceAdd, auth: AuthContext = Depends(get_auth)):
-    """Add a service to a group. Requires editor or higher."""
+    """Add a service to a group, as viewer unless `role` is editor (which needs the group's owner). Requires editor or higher."""
     group = db.query_one("SELECT id FROM groups WHERE id = ?", (group_id,))
     if not group:
         raise HTTPException(404, f"Group {group_id} not found")
@@ -13390,6 +13395,7 @@ def add_group_service(group_id: str, req: GroupServiceAdd, auth: AuthContext = D
     # Scope v1: a service joins a group by someone who may change it — its
     # owner or its device's manager (doc 262 §gaps 13).
     service = _require_service_manager(auth, req.service_id)
+    role = _service_group_role(auth, group_id, req.role)
 
     existing = db.query_one(
         "SELECT group_id FROM group_services WHERE group_id = ? AND service_id = ?",
@@ -13399,14 +13405,42 @@ def add_group_service(group_id: str, req: GroupServiceAdd, auth: AuthContext = D
         raise HTTPException(409, f"Service {req.service_id} already in group {group_id}")
 
     db.execute(
-        "INSERT INTO group_services (group_id, service_id) VALUES (?, ?)",
-        (group_id, req.service_id),
+        "INSERT INTO group_services (group_id, service_id, role) VALUES (?, ?, ?)",
+        (group_id, req.service_id, role),
     )
 
     db.audit(auth.owner_id, "group.service.add", group_id,
-             {"service_id": req.service_id})
+             {"service_id": req.service_id, "role": role})
 
-    return {"status": "added", "group_id": group_id, "service_id": req.service_id}
+    return {"status": "added", "group_id": group_id, "service_id": req.service_id, "role": role}
+
+
+def _service_group_role(auth: AuthContext, group_id: str, role: Optional[str]) -> str:
+    """The role a service token gets in a group (doc 752 §6 step 3): `viewer` unless named. A service writes
+    into a group only as an `editor`, which the group's owner or the admin grants; `owner` is for people."""
+    r = groupscope.normalise_role(role or "viewer")
+    if r not in ("viewer", "editor"):
+        raise HTTPException(422, "A service's role in a group is viewer or editor")
+    if r == "editor":
+        _require_group_write(auth, group_id, "owner")
+    return r
+
+
+@app.patch("/api/v1/groups/{group_id}/services/{service_id:path}")
+def set_group_service_role(group_id: str, service_id: str, req: GroupServiceRole,
+                           auth: AuthContext = Depends(get_auth)):
+    """Change a service token's role in a group: viewer or editor. Requires the group's owner or the admin."""
+    _require_group_write(auth, group_id, "owner")
+    row = db.query_one("SELECT role FROM group_services WHERE group_id = ? AND service_id = ?",
+                       (group_id, service_id))
+    if not row:
+        raise HTTPException(404, f"Service {service_id} not in group {group_id}")
+    role = _service_group_role(auth, group_id, req.role)
+    db.execute("UPDATE group_services SET role = ? WHERE group_id = ? AND service_id = ?",
+               (role, group_id, service_id))
+    db.audit(auth.owner_id, "group.service.role", group_id,
+             {"service_id": service_id, "from": row["role"], "to": role})
+    return {"status": "updated", "group_id": group_id, "service_id": service_id, "role": role}
 
 
 @app.delete("/api/v1/groups/{group_id}/services/{service_id:path}")
@@ -13478,10 +13512,18 @@ def add_device_to_group(group_id: str, req: GroupDeviceAdd, auth: AuthContext = 
     if existing:
         raise HTTPException(409, f"Device {req.device_id} already in group {group_id}")
 
-    db.execute(
-        "INSERT INTO group_devices (group_id, device_id) VALUES (?, ?)",
-        (group_id, req.device_id),
-    )
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO group_devices (group_id, device_id) VALUES (?, ?)",
+            (group_id, req.device_id),
+        )
+        # Its services join as viewers, as a service registered on it later would (doc 752 §6 step 3): a
+        # service token's groups are its group_services rows, no longer the groups holding its device.
+        conn.execute(
+            "INSERT OR IGNORE INTO group_services (group_id, service_id, role) "
+            "SELECT ?, id, 'viewer' FROM services WHERE device_id = ?",
+            (group_id, req.device_id),
+        )
 
     db.audit(auth.owner_id, "group.device.add", group_id,
              {"device_id": req.device_id})
@@ -13501,10 +13543,17 @@ def remove_device_from_group(group_id: str, device_id: str, auth: AuthContext = 
     if not existing:
         raise HTTPException(404, f"Device {device_id} not in group {group_id}")
 
-    db.execute(
-        "DELETE FROM group_devices WHERE group_id = ? AND device_id = ?",
-        (group_id, device_id),
-    )
+    with db.transaction() as conn:
+        conn.execute(
+            "DELETE FROM group_devices WHERE group_id = ? AND device_id = ?",
+            (group_id, device_id),
+        )
+        # Its services' viewer rows go with it; a role the group's owner granted (editor) stays until removed.
+        conn.execute(
+            "DELETE FROM group_services WHERE group_id = ? AND role = 'viewer' "
+            "AND service_id IN (SELECT id FROM services WHERE device_id = ?)",
+            (group_id, device_id),
+        )
 
     db.audit(auth.owner_id, "group.device.remove", group_id,
              {"device_id": device_id})
@@ -13638,7 +13687,7 @@ def group_status(group_id: str, auth: AuthContext = Depends(get_auth)):
             raise HTTPException(403, f"Not a member of group {group_id}")
 
     services = db.query("""
-        SELECT s.* FROM group_services gs
+        SELECT s.*, gs.role AS group_role FROM group_services gs
         JOIN services s ON s.id = gs.service_id
         WHERE gs.group_id = ?
         ORDER BY s.device_id, s.name

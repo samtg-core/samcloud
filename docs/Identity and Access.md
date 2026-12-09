@@ -151,7 +151,8 @@ PATCH  /groups/{id}/members/{user_id}   an owner changes a role
 DELETE /groups/{id}/members/{user_id}   an owner removes a member
 POST   /groups/{id}/devices             add a device you manage (editor or owner)
 DELETE /groups/{id}/devices/{device}    remove a device (owner)
-POST   /groups/{id}/services            add a service you manage (editor or owner)
+POST   /groups/{id}/services            add a service you manage (editor or owner), as viewer unless role says editor
+PATCH  /groups/{id}/services/{service}  an owner sets a service's role: viewer or editor
 DELETE /groups/{id}/services/{service}  remove a service (owner)
 ```
 
@@ -169,7 +170,8 @@ The registry answers one question for every list, read, write and delivery: "may
 ### Who belongs to which group
 
 - **A user** is a member of every group with a membership row (`group_members`), at that row's role. A `group:<id>` scope on the token with no row makes them a viewer of that group, if it exists.
-- **A device or service token** is an editor of every group that holds its device.
+- **A device token** is an editor of every group that holds its device.
+- **A service token** is a member of the groups that list it (`group_services`), at that row's role: `viewer` unless the group's owner or the admin promotes it to `editor` (doc 752 §6 step 3). A viewer reads and answers, and creates nothing. A service joins as a viewer when it registers on a device the group holds, or when its device joins the group; when the device leaves, its viewer rows go too, and a granted `editor` stays until an owner removes it. A service that writes for a caller does it on the caller's grant (`POST /grants`), not its own role.
 - **The admin** is owner of every group.
 
 ### Reads: who can see what
