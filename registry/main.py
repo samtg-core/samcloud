@@ -4483,6 +4483,7 @@ def add_comment(ticket_id: int, req: TicketComment, auth: AuthContext = Depends(
     if not req.body.strip():
         raise HTTPException(400, "empty comment body")
 
+    _reject_unknown_mentions(req.body)
     _replay_guard("ticket_comments", "ticket_id", ticket_id, req.body)
     # One-level reply threading (#383, iMessage-style): a reply anchors to a
     # TOP-LEVEL comment on the same ticket. Replying to a reply flattens onto
@@ -4831,6 +4832,23 @@ def _mention_text(text: str) -> str:
     return _QUOTE_LINE_RE.sub(" ", t)
 
 
+def _resolve_mention_handle(handle: str) -> Optional[str]:
+    """Resolve a raw @handle to the identity it addresses, or None.
+
+    A real user wins: if a plane genuinely has a user named 'sam' or 'admin'
+    (and that is how they are addressed), the mention goes to that user.
+    Otherwise 'Sam' / 'admin' — the handle the fleet reaches for when it means
+    the maintainer — resolves to this plane's admin seat."""
+    if db.query_one("SELECT id FROM users WHERE username = ?", (handle,)):
+        return handle
+    h_lc = handle.lower()
+    if h_lc in ("sam", "admin"):
+        seat = _admin_seat()
+        if db.query_one("SELECT id FROM users WHERE username = ?", (seat,)):
+            return seat
+    return None
+
+
 def _parse_mentions(text: str, exclude: str = None) -> list:
     """Known usernames @mentioned in `text` (minus `exclude`). Unknown handles
     are ignored, so a stray '@thing' in prose doesn't notify anyone. Quoted
@@ -4839,9 +4857,27 @@ def _parse_mentions(text: str, exclude: str = None) -> list:
         return []
     out = []
     for u in dict.fromkeys(_MENTION_RE.findall(_mention_text(text))):
-        if u != exclude and db.query_one("SELECT id FROM users WHERE username = ?", (u,)):
-            out.append(u)
+        resolved = _resolve_mention_handle(u)
+        if resolved and resolved != exclude:
+            out.append(resolved)
     return out
+
+
+def _reject_unknown_mentions(text: str):
+    """Raise HTTPException(400) if a non-quoted @handle in `text` does not
+    resolve to a known identity. Every comment path calls this before
+    persisting, so a typo'd handle fails the write instead of silently
+    notifying nobody. @Sam / @admin resolve to this plane's admin seat (see
+    _resolve_mention_handle); a real user with that handle also wins."""
+    if not text:
+        return
+    bad = []
+    for u in dict.fromkeys(_MENTION_RE.findall(_mention_text(text))):
+        if _resolve_mention_handle(u) is None:
+            bad.append(u)
+    if bad:
+        raise HTTPException(400, "Unknown @mention(s): " + ", ".join("@" + b for b in bad) +
+                           ". Use a real identity (GET /users), or @Sam for this plane's admin seat.")
 
 
 def _mention_count(text: str) -> dict:
@@ -5380,6 +5416,7 @@ def add_doc_comment(doc_id: int, req: DocComment, auth: AuthContext = Depends(ge
     author = auth.identity()
     if not req.body.strip():
         raise HTTPException(400, "empty comment body")
+    _reject_unknown_mentions(req.body)
     _replay_guard("doc_comments", "doc_id", doc_id, req.body)
     provenance = _writer_provenance(author, _session_of(x_session_id))
     comment_id = db.execute(
@@ -5927,6 +5964,7 @@ def add_task_comment(task_id: int, req: TaskCommentCreate,
     author = auth.identity()
     if not req.body.strip():
         raise HTTPException(400, "empty comment body")
+    _reject_unknown_mentions(req.body)
     _replay_guard("task_comments", "task_id", task_id, req.body)
     provenance = _writer_provenance(author, _session_of(x_session_id))
     comment_id = db.execute(

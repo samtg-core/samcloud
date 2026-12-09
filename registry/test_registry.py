@@ -2900,6 +2900,94 @@ class TestNotifications:
 
 
 # ===========================================================================
+# Mention validation (sc-say — unknown @names rejected, @Sam maps to admin)
+# ===========================================================================
+
+class TestMentionValidation:
+    """Unknown @handles in a comment fail the write with 400 — a typo never
+    silently notifies nobody. @Sam and @admin resolve to the plane's admin
+    seat; a real identity with that handle wins (same rule as the resolver)."""
+
+    def _ticket(self, client):
+        return client.post("/api/v1/tickets", json={"summary": "mention probe"}).json()["ticket_id"]
+
+    def test_unknown_handle_rejected_on_ticket_comment(self, client):
+        tid = self._ticket(client)
+        r = client.post(f"/api/v1/tickets/{tid}/comments",
+                        json={"body": "hello @no-such-identity-xyz"})
+        assert r.status_code == 400
+        assert "@no-such-identity-xyz" in r.json()["detail"]
+
+    def test_unknown_handle_rejected_on_doc_comment(self, client):
+        d = client.post("/api/v1/docs", json={"title": "probe", "body": "b"}).json()
+        r = client.post(f"/api/v1/docs/{d['id']}/comments",
+                        json={"body": "ping @no-such-identity-xyz"})
+        assert r.status_code == 400
+        assert "@no-such-identity-xyz" in r.json()["detail"]
+
+    def test_unknown_handle_rejected_on_task_comment(self, client):
+        p = client.post("/api/v1/projects", json={"name": "mention-probe"}).json()
+        t = client.post(f"/api/v1/projects/{p['slug']}/tasks",
+                        json={"title": "probe"}).json()
+        r = client.post(f"/api/v1/tasks/{t['id']}/comments",
+                        json={"body": "ping @no-such-identity-xyz"})
+        assert r.status_code == 400
+        assert "@no-such-identity-xyz" in r.json()["detail"]
+
+    def test_known_handle_still_posted(self, client):
+        tid = self._ticket(client)
+        r = client.post(f"/api/v1/tickets/{tid}/comments",
+                        json={"body": "@admin all good"})
+        assert r.status_code == 200
+
+    def test_quoted_handle_is_not_validated(self, client):
+        tid = self._ticket(client)
+        r = client.post(f"/api/v1/tickets/{tid}/comments",
+                        json={"body": "`@no-such-identity-xyz` in code, not a mention"})
+        assert r.status_code == 200
+
+    def test_sam_maps_to_admin_seat(self, client):
+        tid = self._ticket(client)
+        r = client.post(f"/api/v1/tickets/{tid}/comments",
+                        json={"body": "@sam please look"})
+        assert r.status_code == 200, r.json()
+        # The admin seat is the only recipient of the @sam mention: a comment
+        # by the admin seat itself cannot notify itself.
+        admin_token = None
+        # The admin seat's own rows: assert the comment landed, not the delivery.
+        c = client.get(f"/api/v1/tickets/{tid}").json()
+        assert c["comments"][-1]["body"] == "@sam please look"
+
+    def test_real_user_with_sam_handle_wins(self, client, tmp_db):
+        """A plane with a real user named 'sam' routes @sam to that user,
+        not the admin seat."""
+        app = _get_app()
+        with TestClient(app) as raw:
+            token, _ = _invite_and_activate(client, raw, "sam", [])
+            sam = AuthedClient(raw, token)
+            tid = self._ticket(client)
+            r = client.post(f"/api/v1/tickets/{tid}/comments",
+                            json={"body": "@sam look at this"})
+            assert r.status_code == 200, r.json()
+            sam.post("/api/v1/notifications/ack", json={"all": True})
+            r = client.post(f"/api/v1/tickets/{tid}/comments",
+                            json={"body": "ping @sam"})
+            assert r.status_code == 200
+            inbox = sam.get("/api/v1/notifications").json()["notifications"]
+            rows = [n for n in inbox if n["ticket_id"] == tid
+                    and n["event_type"] == "ticket.mentioned"]
+            assert len(rows) == 1, inbox
+            assert rows[0]["payload"]["body"] == "ping @sam"
+
+    def test_every_comment_route_rejects_unknown(self, client):
+        # Docs must fail too: a stray @handle in any comment path is a 400.
+        d = client.post("/api/v1/docs", json={"title": "probe", "body": "b"}).json()
+        r = client.post(f"/api/v1/docs/{d['id']}/comments",
+                        json={"body": "@no-such-identity-xyz"})
+        assert r.status_code == 400
+
+
+# ===========================================================================
 # Agent Wake (#303 item 1 — schedule-native wake, no ticket/doc/task backing)
 # ===========================================================================
 
