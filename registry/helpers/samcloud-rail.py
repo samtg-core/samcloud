@@ -73,7 +73,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-RAIL_VERSION = "3.19.0"   # A schedule firing is a turn that holds nothing (ticket 950).
+RAIL_VERSION = "3.20.0"   # A native turn that ends on an error says so on its object (ticket 1259).
 
 # ── config ───────────────────────────────────────────────────────────────────
 
@@ -251,14 +251,17 @@ def _write_0600(path: Path, text: str) -> None:
     os.chmod(path, 0o600)            # an existing file keeps 0600 too
 
 
-def _api(method: str, path: str, body: dict = None, timeout: int = 20):
+def _api(method: str, path: str, body: dict = None, timeout: int = 20,
+         session_id: str = ""):
     tok = _token()
     if not tok:
         raise RuntimeError(f"no token at {TOKEN_PATH}")
+    headers = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"}
+    if session_id:
+        # The conversation this write belongs to (doc 265 §2), as sc-say stamps it.
+        headers["X-Session-Id"] = session_id
     req = urllib.request.Request(
-        API + path, method=method,
-        headers={"Authorization": f"Bearer {tok}",
-                 "Content-Type": "application/json"},
+        API + path, method=method, headers=headers,
         data=json.dumps(body).encode() if body is not None else None)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)
@@ -910,9 +913,156 @@ def start_stream_holder(key: str, sid: str, prompt: str, resume: bool):
         time.sleep(0.02)
     if not pid:
         raise RuntimeError(f"{key}: holder launcher did not report a pid")
-    if not STREAM_CMD:
+    if STREAM_CMD:
+        _start_turn_watch(key, out_name, pid, sid)
+    else:
         deliver_stream(key, prompt)
     return pid, out_name
+
+
+# ── a native turn that ends on an error (ticket 1259) ───────────────────────
+#
+# A native stream client posts nothing itself ("No Samcloud API, auto-post or
+# retry", clients/hermes/stream.py), and the rail reads its output only to see
+# that it is alive. So a turn that ended on an error ended in silence: on
+# 2026-12-05 hermes-obelisk failed three turns on task 1850 between 13:58 and
+# 15:08 UTC, the binding read open and the registration `rc 0, cause ok`, and
+# the requester learned of it from the container's log. The client already
+# writes the outcome: `message.complete` with `status: "error"`, an
+# `error_surface` and the input row it did not answer. A watcher beside each
+# native holder reads its own output file and posts that, once, on the object
+# the thread's latest delivery sat on. It reports; it never retries, re-sends
+# or nudges. The batch adapter's cap notice (#895) is the same idea for a turn
+# the adapter ran.
+
+def _start_turn_watch(key: str, out_name: str, pid: int, sid: str) -> None:
+    """Detached, one per holder generation; it ends when the holder does."""
+    tdir = STATE_DIR / "threads" / key
+    try:
+        with open(tdir / "err.log", "ab") as err:
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--watch-turns",
+                              key, out_name, str(pid), sid],
+                             stdin=subprocess.DEVNULL, stdout=err, stderr=err,
+                             start_new_session=True, cwd=str(tdir))
+    except Exception as e:                     # the holder runs either way
+        log(f"{key}: turn watch not started (non-fatal): {e}")
+
+
+def turn_failure_notice(payload: dict) -> str:
+    """The comment for a native turn that ended on an error, from the client's
+    own terminal event. Every field is the client's; nothing is inferred. The
+    unanswered input row keeps two reports of two turns different bodies (the
+    plane refuses a byte-identical body re-posted on a thread, `_replay_guard`)."""
+    surface = payload.get("error_surface") if isinstance(payload.get("error_surface"), dict) else {}
+    persisted = payload.get("persisted_turn") if isinstance(payload.get("persisted_turn"), dict) else {}
+
+    def code(value):
+        text = str(value).replace("`", "'")[:120]
+        return f"`{text}`" if value not in (None, "") else "unknown"
+
+    error = " ".join(str(payload.get("error") or "").replace("`", "'").split())[:300]
+    lines = ["**No reply on this one: the turn ended on an error.**", ""]
+    where = f"{code(surface.get('layer'))} / {code(surface.get('code'))}"
+    if surface.get("provider"):
+        where += f" from {code(surface.get('provider'))}"
+    if surface.get("model"):
+        where += f", model {code(surface.get('model'))}"
+    lines.append(f"- error: {where}")
+    if error:
+        lines.append(f"- message: {error}")
+    if "retryable" in surface:
+        lines.append(f"- retryable, by the client's account: {bool(surface.get('retryable'))}")
+    row = persisted.get("user_row_id")
+    if type(row) is int:
+        lines.append(f"- unanswered input: native row `{row}`")
+    lines += ["", "The rail retried and re-sent nothing. The next message on this "
+              "thread starts a new turn in the same conversation."]
+    return "\n".join(lines)
+
+
+def _turn_failed(frame) -> dict:
+    """The payload of a native `message.complete` that reports an error, else {}."""
+    params = frame.get("params") if isinstance(frame, dict) else None
+    if (not isinstance(params, dict) or frame.get("method") != "event"
+            or params.get("type") != "message.complete"):
+        return {}
+    payload = params.get("payload")
+    return payload if isinstance(payload, dict) and payload.get("status") == "error" else {}
+
+
+def _latest_reply(tdir: Path) -> str:
+    """`task 1850`: the object of the newest delivery recorded in in.jsonl."""
+    try:
+        lines = (tdir / "in.jsonl").read_text(errors="replace").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        try:
+            reply = json.loads(line).get("reply")
+        except (ValueError, AttributeError):
+            continue
+        if reply:
+            return reply
+    return ""
+
+
+def _post_comment(reply: str, text: str, sid: str) -> dict:
+    kind, _, oid = reply.replace("#", "").strip().partition(" ")
+    path = {"ticket": "tickets", "doc": "docs", "task": "tasks"}.get(kind)
+    if not path or not oid.strip().isdigit():
+        raise ValueError(f"cannot address a report to {reply!r}")
+    return _api("POST", f"/{path}/{oid.strip()}/comments", {"body": text}, session_id=sid)
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def watch_turns(key: str, out_name: str, pid: int, sid: str, *, poll: float = 1.0) -> int:
+    """Follow one holder generation's output; report each errored turn once.
+
+    Reads to the end before it checks the holder, so a failure written just
+    before an exit is still reported. Returns the number of reports posted."""
+    tdir = STATE_DIR / "threads" / key
+    path, pos, buf, posted = tdir / out_name, 0, b"", 0
+    while True:
+        alive = _pid_alive(pid)
+        try:
+            with open(path, "rb") as f:
+                f.seek(pos)
+                chunk = f.read()
+        except OSError:
+            chunk = b""
+        if chunk:
+            pos += len(chunk)
+            *lines, buf = (buf + chunk).split(b"\n")
+            for line in lines:
+                try:
+                    payload = _turn_failed(json.loads(line))
+                except ValueError:
+                    continue
+                if not payload:
+                    continue
+                reply = _latest_reply(tdir)
+                if not reply:
+                    log(f"{key}: turn ended on an error; no delivery object to report it on")
+                    continue
+                try:
+                    _post_comment(reply, turn_failure_notice(payload), sid)
+                    posted += 1
+                    log(f"{key}: turn ended on an error; reported on {reply}")
+                except Exception as e:
+                    log(f"{key}: turn ended on an error; report on {reply} failed: {e}")
+            continue
+        if not alive:
+            return posted
+        time.sleep(poll)
 
 
 def deliver_stream(key: str, text: str) -> None:
@@ -954,7 +1104,8 @@ def deliver_stream(key: str, text: str) -> None:
     try:
         with open(tdir / "in.jsonl", "a") as f:
             f.write(json.dumps({"ts": int(time.time()), "chars": len(text),
-                                "text": text}, ensure_ascii=False) + "\n")
+                                "reply": _reply_target(key), "text": text},
+                               ensure_ascii=False) + "\n")
     except OSError as e:
         log(f"{key}: in.jsonl append failed (non-fatal): {e}")
 
@@ -2870,4 +3021,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--watch-turns"]:
+        _key, _out, _pid, _sid = sys.argv[2:6]
+        watch_turns(_key, _out, int(_pid), _sid)
+    else:
+        main()
