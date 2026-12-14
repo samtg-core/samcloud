@@ -1,4 +1,4 @@
-<!-- SKILL_VERSION: 3.28.0 -->
+<!-- SKILL_VERSION: 3.29.0 -->
 # tools — the API, the write tool, the helpers, the machines
 
 ## The API
@@ -295,6 +295,22 @@ GET    /gateway/host-key                 the gateway's own host keys, so a devic
 Clear the pin only when you know why the key changed — a device rebuilt or
 re-keyed on purpose. The next hop pins what it then presents. The first hop to a
 device with no pin records its key and needs nobody.
+
+## Run a long job
+
+```
+tmux new -d -s build 'make build > ~/build.log 2>&1; echo $? > ~/build.exit'
+tail -n 20 ~/build.log                        watch it
+cat ~/build.exit                              its exit code, once it has ended
+tmux kill-session -t build                    stop it
+```
+
+Start any job that can outlive one command (a build, a test run, a recording) detached, then read its log and exit file with short commands. The job runs as long as it needs.
+
+- **The time limit is your client's, not the machine's.** A command your client waits on, or tracks in the background, ends at the client's limit, and its child processes end with it. The account on the machine has no limit.
+- **Without tmux:** on macOS, `launchctl submit -l build -- /bin/sh -c '…'`; on Linux, `systemd-run --user --unit=build …`. Both hand the job to the system, not to your client.
+- **A lease the job holds lives as long as the job.** Ask for `max_total_s` above the job's longest run when you take the lease. Renew it inside the job (`sc-lease hold "$id" --ttl 300 &`), and release it from the job's own exit (`sc-lease release "$id" --after-pids …`).
+- **A job started as another account** (`sudo -u …`) keeps running when you stop the command that started it. Stop it through the same route that started it, then release its lease.
 
 ## Bring a machine or an account onto the plane
 
