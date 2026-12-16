@@ -7798,6 +7798,11 @@ AND NOT EXISTS (
 ) """
 
 
+_INBOX_PAGE_SIZE = 50
+_RAIL_EVENT = "AND n.event_type != 'doc.published' "
+_CATCHUP_ROWS = "n.recipient=? AND n.read=0 AND n.delivered_to IS NULL " + _RAIL_EVENT + _DELIVERY_READY
+
+
 class DeliveryPause(StrictModel):
     thread_id: Optional[int] = Field(default=None, strict=True, gt=0, le=2**63-1)
     all_threads: bool = Field(default=False, strict=True)
@@ -7821,10 +7826,10 @@ def _ring_resumed_deliveries(*, from_worker=False):
         # high-water mark before signalling so later arrivals cannot make a
         # draining inbox look stuck. Never use this as a delivery receipt.
         with db.transaction() as conn:
-            conn.execute("""INSERT INTO delivery_catchups(recipient,through_id,remaining)
-                SELECT recipient,max(id),count(*) FROM notifications
-                WHERE recipient=? AND read=0 AND delivered_to IS NULL
-                GROUP BY recipient HAVING count(*)>50
+            conn.execute(f"""INSERT INTO delivery_catchups(recipient,through_id,remaining)
+                SELECT n.recipient,max(n.id),count(*) FROM notifications n
+                WHERE {_CATCHUP_ROWS}
+                GROUP BY n.recipient HAVING count(*)>{_INBOX_PAGE_SIZE}
                 ON CONFLICT(recipient) DO UPDATE SET through_id=excluded.through_id,
                     remaining=excluded.remaining""", (row["recipient"],))
         target = f"user:{row['uid']}"
@@ -7849,8 +7854,8 @@ def _advance_delivery_catchups():
     for watch in db.query("""SELECT c.*,u.id AS uid FROM delivery_catchups c
                              JOIN users u ON u.username=c.recipient"""):
         who,top,old=watch["recipient"],watch["through_id"],watch["remaining"]
-        left=db.query_one("""SELECT count(*) AS n FROM notifications
-            WHERE recipient=? AND id<=? AND read=0 AND delivered_to IS NULL""",(who,top))["n"]
+        left=db.query_one(f"""SELECT count(*) AS n FROM notifications n
+            WHERE {_CATCHUP_ROWS} AND n.id<=?""",(who,top))["n"]
         if left>=old:
             continue
         if not left:
@@ -7916,7 +7921,7 @@ def resume_delivery(username: str, pause_id: str, auth: AuthContext = Depends(re
 
 @app.get("/api/v1/notifications")
 def list_notifications(request: Request,
-                       unread: bool = True, limit: int = 50,
+                       unread: bool = True, limit: int = _INBOX_PAGE_SIZE,
                        unclaimed: bool = False, ticket_id: int = None,
                        thread: str = None, lane_scope: str = None,
                        undelivered: bool = False, for_conversation: str = None,
@@ -7980,7 +7985,7 @@ def list_notifications(request: Request,
     if delivery:
         # Filter before LIMIT: an old publish backlog must not hide real work.
         # The ordinary inbox remains the complete audit view.
-        tid_clause += "AND n.event_type != 'doc.published' "
+        tid_clause += _RAIL_EVENT
     if undelivered:
         # doc 174: delivered means delivered — a row the rail wrote into a
         # conversation is never offered again, to anyone. (An earlier draft

@@ -265,3 +265,38 @@ def test_retry_signal_after_failure(client,monkeypatch):
     assert db.query_one("SELECT remaining FROM delivery_catchups")['remaining']==51
     main._ring_resumed_deliveries()
     assert db.query_one("SELECT remaining FROM delivery_catchups")['remaining']==50
+
+
+def test_skips_legacy_and_unreleased(client):
+    reader,(a,b)=setup(client)
+    one=hold(client,thread_id=a)
+    two=hold(client,thread_id=b)
+    for _ in range(51):
+        row(a)
+        row(b)
+        n=row(a)
+        db.execute("update notifications set event_type='doc.published' where id=?",(n,))
+    assert client.delete(route+'/'+one).json()['released']
+    def counts():
+        return [r['remaining'] for r in db.query('select remaining from delivery_catchups')]
+    assert counts()==[51]
+    db.execute("update notifications set delivered_to='done' where thread_id=? and event_type='schedule.fired'",(a,))
+    main._advance_delivery_catchups()
+    assert counts()==[]
+    assert client.delete(route+'/'+two).json()['released']
+    assert counts()==[51]
+    db.execute("update notifications set delivered_to='done' where thread_id=?",(b,))
+    main._advance_delivery_catchups()
+    assert counts()==[]
+
+def test_new_hold_during_progress(client):
+    reader,(a,b)=setup(client)
+    key=hold(client,thread_id=a)
+    for _ in range(51):row(a)
+    assert client.delete(route+'/'+key).json()['released']
+    assert db.query_one('select remaining from delivery_catchups')['remaining']==51
+    again=hold(client,thread_id=a)
+    main._advance_delivery_catchups()
+    assert not db.query('select * from delivery_catchups')
+    assert client.delete(route+'/'+again).json()['released']
+    assert db.query_one('select remaining from delivery_catchups')['remaining']==51
