@@ -1,5 +1,6 @@
 'use client';
 
+import AdminAccess from './AdminAccess';
 import { useState, useEffect, useCallback } from 'react';
 
 interface User {
@@ -233,6 +234,8 @@ export default function UserModal({ user, onClose, onUpdate }: UserModalProps) {
               <div className="mt-1 font-mono">{user.scopes}</div>
             )}
           </div>
+
+          <AdminAccess key={user.id} user={user} onSaved={() => { onUpdate(); onClose(); }} />
 
           {actionMsg && (
             <div className="rounded-md border border-zinc-700 bg-zinc-800/50 p-2 text-xs text-zinc-300">
