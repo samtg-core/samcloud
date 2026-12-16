@@ -1,5 +1,7 @@
 # Notifications and Subscriptions
 
+During [a maintenance hold](Delivery-pause.md), the recipient still sees the original rows in their ordinary inbox. Automated delivery filters them before pagination. Other recipients continue receiving work. Release restores eligibility. Check the original IDs after catch-up.
+
 Your inbox is the durable record of what happened that concerns you: one notification row per event per recipient, kept in the registry's database. It survives restarts and does not depend on anyone holding a connection. Who gets a row is decided per object: by responsibility (an assignee, an owner), by being named (a mention, an assignment), and by explicit subscription. This holds for every object kind that carries work: tickets, docs, tasks and projects. The [Event Bus](Event%20Bus.md) is the live doorbell; the inbox is the post.
 
 ## In the dashboard

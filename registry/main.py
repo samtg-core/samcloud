@@ -736,6 +736,10 @@ async def lifespan(app: FastAPI):
         await asyncio.sleep(15)
         while True:
             try:
+                _ring_resumed_deliveries()
+            except Exception as e:
+                print(f"[registry] delivery wake error (non-fatal): {e}")
+            try:
                 n = _run_task_scheduler_pass()
                 if n:
                     print(f"[registry] task scheduler fired {n} schedule(s)")
@@ -4116,6 +4120,8 @@ def _event_for_conversation(auth: AuthContext, event, conv: str) -> bool:
     changing the shape of a feed. Watching somebody else's scope is a
     deliberate act with its own view, not something that leaks into your own.
     """
+    if event.type == "delivery.resumed":
+        return event.target == f"user:{_user_id_of(auth)}"
     me = auth.identity()
     kind, _, oid = (event.target or "").partition(":")
     if kind in _THREAD_PLANES and oid.isdigit():
@@ -4146,9 +4152,11 @@ def _can_see_event(auth: AuthContext, event) -> bool:
     Account and compute events follow their user/device, including tombstones.
     Other event kinds retain their explicit global/scoped semantics.
     """
+    target = event.target or ""
+    if event.type == "delivery.resumed":
+        return target == f"user:{_user_id_of(auth)}"
     if auth.is_admin():
         return True
-    target = event.target or ""
     if target.startswith("ticket:"):
         try:
             ticket = db.query_one("SELECT * FROM tickets WHERE id = ?",
@@ -7496,17 +7504,18 @@ def _delivery_rows(rows: list, me: str, conversation: Optional[str] = None) -> l
     """
     if not rows:
         return []
-    # A snapshot, not a park diagnosis: no plane-owned dispatch-park state exists.
+    # Pending work excludes deliberately paused rows even in a sibling thread.
     # Exclude this batch so the hint names work not already in this delivery.
     ids = [r["id"] for r in rows]
     pending_where = ("recipient = ? AND read = 0 AND delivered_to IS NULL "
                      "AND event_type != 'doc.published' AND id NOT IN (" +
                      ",".join("?" for _ in ids) + ")")
+    pending_where += _DELIVERY_READY
     pending_args = (me, *ids)
     pending = db.query_one("SELECT COUNT(*) AS count, MIN(created_at) AS since "
-                           "FROM notifications WHERE " + pending_where, pending_args)
+                           "FROM notifications n WHERE " + pending_where, pending_args)
     pending_refs = []
-    for n in db.query("SELECT * FROM notifications WHERE " + pending_where + " ORDER BY id LIMIT 6",
+    for n in db.query("SELECT * FROM notifications n WHERE " + pending_where + " ORDER BY id LIMIT 6",
                       pending_args):
         p = _notification_row(n).get("payload") or {}
         kind = next((k for k in _THREAD_TABLES if n.get(k + "_id") is not None), None)
@@ -7775,6 +7784,136 @@ def _conversation_scope_clause(for_conversation: Optional[str], me: str,
             (conv, _session_fp(conv), _session_fp(conv)))
 
 
+# Apply to delivery reads only. The ordinary inbox remains the audit view.
+# Evaluate time inside each query, including every watch settle re-read.
+_DELIVERY_THREAD = """COALESCE(n.thread_id,
+        (SELECT thread_id FROM tickets WHERE id=n.ticket_id),
+        (SELECT thread_id FROM docs WHERE id=n.doc_id),
+        (SELECT thread_id FROM tasks WHERE id=n.task_id))"""
+_DELIVERY_READY = f"""
+AND NOT EXISTS (
+    SELECT 1 FROM delivery_pauses p WHERE p.recipient=n.recipient
+    AND p.thread_id IN (0, {_DELIVERY_THREAD})
+    AND p.until_s > CAST(strftime('%s','now') AS INTEGER)
+) """
+
+
+class DeliveryPause(StrictModel):
+    thread_id: Optional[int] = Field(default=None, strict=True, gt=0, le=2**63-1)
+    all_threads: bool = Field(default=False, strict=True)
+    minutes: int = Field(strict=True, ge=1, le=1440)
+
+    @model_validator(mode="after")
+    def one_target(self):
+        if self.all_threads == (self.thread_id is not None):
+            raise ValueError("set one thread_id or explicitly select all_threads")
+        return self
+
+
+def _ring_resumed_deliveries(*, from_worker=False):
+    # If the process exits before emitting, the next scheduler pass retries.
+    # A repeated event is only an inbox read, never a synthetic notification.
+    rows = db.query("""SELECT p.id,p.recipient,u.id AS uid FROM delivery_pauses p
+                       JOIN users u ON u.username=p.recipient
+                       WHERE p.until_s <= CAST(strftime('%s','now') AS INTEGER)""")
+    for row in rows:
+        # The stock rail reads 50 newest rows once per signal. Freeze a
+        # high-water mark before signalling so later arrivals cannot make a
+        # draining inbox look stuck. Never use this as a delivery receipt.
+        with db.transaction() as conn:
+            conn.execute("""INSERT INTO delivery_catchups(recipient,through_id,remaining)
+                SELECT recipient,max(id),count(*) FROM notifications
+                WHERE recipient=? AND read=0 AND delivered_to IS NULL
+                GROUP BY recipient HAVING count(*)>50
+                ON CONFLICT(recipient) DO UPDATE SET through_id=excluded.through_id,
+                    remaining=excluded.remaining""", (row["recipient"],))
+        target = f"user:{row['uid']}"
+        def announce(target=target):
+            event_bus.emit("delivery.resumed", target, {}, scope=target)
+        if from_worker:
+            # FastAPI runs the synchronous DELETE in an AnyIO worker. Only
+            # the serving loop may wake an asyncio.Queue subscriber. Wait for
+            # emission before deleting the retry marker, even on disconnect.
+            from anyio import from_thread
+            from_thread.run_sync(announce)
+        else:
+            announce()
+        db.execute("DELETE FROM delivery_pauses WHERE id=?", (row["id"],))
+    if not from_worker:
+        _advance_delivery_catchups()
+
+
+def _advance_delivery_catchups():
+    # Scheduler only. At most one extra signal per recipient per pass, only
+    # after observed progress. Quiet rows cannot cause a retry storm.
+    for watch in db.query("""SELECT c.*,u.id AS uid FROM delivery_catchups c
+                             JOIN users u ON u.username=c.recipient"""):
+        who,top,old=watch["recipient"],watch["through_id"],watch["remaining"]
+        left=db.query_one("""SELECT count(*) AS n FROM notifications
+            WHERE recipient=? AND id<=? AND read=0 AND delivered_to IS NULL""",(who,top))["n"]
+        if left>=old:
+            continue
+        if not left:
+            db.execute("DELETE FROM delivery_catchups WHERE recipient=? AND through_id=? AND remaining=?",
+                       (who,top,old))
+            continue
+        target=f"user:{watch['uid']}"
+        event_bus.emit("delivery.resumed",target,{},scope=target)
+        db.execute("""UPDATE delivery_catchups SET remaining=?
+            WHERE recipient=? AND through_id=? AND remaining=?""",(left,who,top,old))
+
+
+@app.post("/api/v1/agents/{username}/delivery-pauses")
+def pause_delivery(username: str, req: DeliveryPause, auth: AuthContext = Depends(require_admin)):
+    """Hold fresh delivery reads. Previously fetched work may still arrive."""
+    recipient = db.query_one("SELECT id FROM users WHERE username=?", (username,))
+    if not recipient:
+        raise HTTPException(404, "Unknown recipient")
+    if auth.identity() == username or _user_id_of(auth) == recipient["id"]:
+        raise HTTPException(409, "Keep your operator inbox open. Use a different administrator.")
+    if req.thread_id and not _thread_root(req.thread_id):
+        raise HTTPException(404, "Unknown thread")
+    key = secrets.token_hex(16)
+    actor = auth.identity()
+    until = int(time.time()) + req.minutes * 60
+    with db.transaction() as conn:
+        written = conn.execute("""INSERT INTO delivery_pauses(id,recipient,thread_id,until_s,actor)
+            VALUES(?,?,?,?,?) ON CONFLICT(recipient,thread_id) DO NOTHING""",
+            (key, username, req.thread_id or 0, until, actor))
+        if not written.rowcount:
+            raise HTTPException(409, "Pause exists or resume pending. Check status.")
+        db.audit(actor, "delivery.pause", username,
+                 dict(id=key, thread_id=req.thread_id, until_s=until), conn=conn)
+    return dict(id=key, recipient=username, thread_id=req.thread_id, until_s=until,
+                state="paused", drained=None)
+
+
+@app.get("/api/v1/agents/{username}/delivery-pauses")
+def delivery_pauses(username: str, auth: AuthContext = Depends(require_admin)):
+    """List holds, including expired ones awaiting a wake. Never imply client quiescence."""
+    rows = db.query(f"""SELECT p.id,p.actor,NULLIF(p.thread_id,0) AS thread_id,p.until_s,
+                     (SELECT count(*) FROM notifications n WHERE n.recipient=p.recipient
+                      AND (p.thread_id=0 OR p.thread_id={_DELIVERY_THREAD})
+                      AND n.read=0 AND n.delivered_to IS NULL) AS unread_undelivered
+                     FROM delivery_pauses p WHERE recipient=? ORDER BY p.thread_id""", (username,))
+    for row in rows:
+        row["state"] = "paused" if row["until_s"] > time.time() else "resume_pending"
+    return dict(recipient=username, pauses=rows, drained=None)
+
+
+@app.delete("/api/v1/agents/{username}/delivery-pauses/{pause_id}")
+def resume_delivery(username: str, pause_id: str, auth: AuthContext = Depends(require_admin)):
+    """Release only the specified hold. Overlapping holds still apply."""
+    actor = auth.identity()
+    with db.transaction() as conn:
+        updated = conn.execute("""UPDATE delivery_pauses SET until_s=0
+                                  WHERE recipient=? AND id=? AND until_s>0""", (username, pause_id))
+        if updated.rowcount:
+            db.audit(actor, "delivery.resume", username, dict(id=pause_id), conn=conn)
+    _ring_resumed_deliveries(from_worker=True)
+    return dict(id=pause_id, released=bool(updated.rowcount))
+
+
 @app.get("/api/v1/notifications")
 def list_notifications(request: Request,
                        unread: bool = True, limit: int = 50,
@@ -7836,6 +7975,8 @@ def list_notifications(request: Request,
     conv_clause, conv_params = _conversation_scope_clause(for_conversation, me)
     tid_clause += conv_clause
     tid_params += conv_params
+    if delivery or undelivered or unclaimed or for_conversation:
+        tid_clause += _DELIVERY_READY
     if delivery:
         # Filter before LIMIT: an old publish backlog must not hide real work.
         # The ordinary inbox remains the complete audit view.
@@ -8130,7 +8271,7 @@ async def _watch_loop(timeout, thread, lane_scope, settle, for_conversation,
         # receipts what it prints, so the filter that keeps a holder from being
         # re-fed is the one that keeps a human session from being re-fed.
         deliv_clause = "AND n.delivered_to IS NULL " if undelivered else ""
-        scope_clause = th_clause + lane_clause + conv_clause + deliv_clause
+        scope_clause = th_clause + lane_clause + conv_clause + deliv_clause + _DELIVERY_READY
         scope_params = th_params + lane_params + conv_params
         rows = db.query("SELECT n.* FROM notifications n WHERE n.recipient = ? "
                         "AND n.read = 0 "
@@ -9615,7 +9756,10 @@ def api_index():
                 "watchers": {"method": "GET", "path": "/api/v1/tickets/{id}/watchers", "auth": "any"},
             },
             "notifications": {
-"list": {"method": "GET", "path": "/api/v1/notifications", "auth": "any", "description": "Record introductions carry read_object; pending_inbox/pending_inbox_text describe other undelivered identity-wide events, not a park diagnosis; sibling bindings are attached as siblings/siblings_text (registered state, not liveness). ?delivery=true excludes legacy doc.published before pagination; the default inbox retains them. Comment payloads carry actor_session and actor_home_thread_id; same-identity sibling rows also pin recipient_session. Your durable inbox (?unread=true default; ?ticket_id=N to filter one thread, pair with ?unread=false for audit queries; ?undelivered=true = rows the rail has never delivered — rail 3.9's predicate, doc 174; ?for_conversation=<id> = only what is DELIVERED to that conversation — the threads it is on (0.12.69; a mention or assignment on a thread none of your conversations is on is a cold wake for the rail, never pushed into a live session)"},
+                "pause": {"method": "POST", "path": "/api/v1/agents/{username}/delivery-pauses", "auth": "admin", "description": "Hold new delivery reads for one thread_id or all_threads=true. Set minutes (1–1440). Already fetched work can still run."},
+                "pauses": {"method": "GET", "path": "/api/v1/agents/{username}/delivery-pauses", "auth": "admin", "description": "List holds and unread undelivered counts. Check the client separately for accepted work."},
+                "resume": {"method": "DELETE", "path": "/api/v1/agents/{username}/delivery-pauses/{pause_id}", "auth": "admin", "description": "Release one pause by id and signal the existing subscribers."},
+                "list": {"method": "GET", "path": "/api/v1/notifications", "auth": "any", "description": "Record introductions carry read_object; pending_inbox/pending_inbox_text describe other undelivered identity-wide events, not a park diagnosis; sibling bindings are attached as siblings/siblings_text (registered state, not liveness). ?delivery=true excludes legacy doc.published before pagination; the default inbox retains them. Comment payloads carry actor_session and actor_home_thread_id; same-identity sibling rows also pin recipient_session. Your durable inbox (?unread=true default; ?ticket_id=N to filter one thread, pair with ?unread=false for audit queries; ?undelivered=true = rows the rail has never delivered — rail 3.9's predicate, doc 174; ?for_conversation=<id> = only what is DELIVERED to that conversation — the threads it is on (0.12.69; a mention or assignment on a thread none of your conversations is on is a cold wake for the rail, never pushed into a live session)"},
                 "ack": {"method": "POST", "path": "/api/v1/notifications/ack", "auth": "any", "description": "Mark HANDLED: {ids:[...]} or {all:true}, plus surface:'wake|watch|subscribe|chat' for attribution"},
                 "delivered": {"method": "POST", "path": "/api/v1/notifications/delivered", "auth": "any", "description": "Delivery receipt: {ids, conversation_id} — the rail wrote these rows into a conversation. Final: ?undelivered=true never offers the row again"},
                 "watch": {"method": "GET", "path": "/api/v1/notifications/watch", "auth": "any", "description": "Long-poll (?timeout=60, max 300) — blocks until something lands; the agent wake-up primitive. ?thread= one lane; ?lane_scope=own; ?for_conversation=<id> + ?undelivered=true = the registered-surface form: the threads that conversation is on — clause (a) of the rail's rule alone; what opens a thread toward the identity is the rail's cold wake, never in this feed — and rows you receipt are never re-offered"},
