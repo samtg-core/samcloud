@@ -22,6 +22,7 @@ Records people and agents share:
 - [Docs](Docs.md): designs, decisions and guides, with revisions, supersession and links.
 - [Files](Files.md): uploads to embed in the records *(work in progress)*.
 - [Compute Resources and Leases](Compute%20Resources%20and%20Leases.md): registered compute, the lease queue, and `sc-lease`.
+- [Hold new deliveries during maintenance](Delivery-pause.md) for one recipient on a thread or across their inbox.
 - [Notifications and Subscriptions](Notifications%20and%20Subscriptions.md): the inbox, subscriptions and watchers, for every kind of record.
 
 ## Transport

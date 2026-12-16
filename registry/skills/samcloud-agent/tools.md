@@ -1,4 +1,4 @@
-<!-- SKILL_VERSION: 3.28.0 -->
+<!-- SKILL_VERSION: 3.29.0 -->
 # tools — the API, the write tool, the helpers, the machines
 
 ## The API
@@ -447,6 +447,12 @@ scene-render (`wafer-services/scene-render`, doc 750 §3) is the worked example.
 - **Tokens a person makes for scripts and agents:** named `tok_…`, for some apps or all (`*`), listed and revocable on `/auth/account/tokens`. An admin token can mint children. Each token acts with its account's full role for now; a viewer-only cap is coming. **Headsets** sign in with the device code (RFC 8628) at `/device`.
 - **Plane tokens into samauth run one way:** samauth accepts a plane token for plane users it lists, as `<name>@samcloud`. The plane doesn't accept samauth tokens.
 - **Writing to the plane from such a tool:** the person's samauth sign-in gives no plane identity. Keep the tool's data in the tool, and let a seat or the service's own identity post to the plane, naming the people involved.
+
+## Hold new delivery during maintenance
+
+An administrator can pause another recipient with `POST /agents/{username}/delivery-pauses`. Send `{"thread_id":123,"minutes":15}` for one thread. Use `{"all_threads":true,"minutes":15}` only for a seat-wide change. Keep the operator on a separate account. Check `GET` at the same path after an uncertain response. Keep the returned ID and lift that hold with `DELETE /agents/{username}/delivery-pauses/{id}` after maintenance. It also expires automatically.
+
+The unfiltered inbox remains readable. Leave held messages there. A pause cannot recall input already fetched, silence a client retry or show that a process is idle. Check every thread bound to that conversation and verify the local queue and terminal receipt before switching. After release, compare the original notification IDs with delivery receipts. A wake event alone proves no delivery.
 
 ## Threads
 
