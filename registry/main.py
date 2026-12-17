@@ -1063,6 +1063,8 @@ class ResourceUpdate(StrictModel):
 
 
 class LeaseRequest(StrictModel):
+    request_key: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,128}$")
+    recover_only: bool = Field(default=False, strict=True)
     model: Optional[str] = Field(default=None, min_length=1, max_length=180, pattern=r"^[A-Za-z0-9_@./:+ -]+$")
     service_id: Optional[str] = None
     memory_mb: Optional[int] = Field(default=None, strict=True, ge=0)
@@ -12955,6 +12957,9 @@ def request_lease(resource_id: str, req: LeaseRequest, auth: AuthContext = Depen
         db, resource_id, req, auth.owner_id,
         default_ttl=EXCLUSIVE_DEFAULT_TTL_S,
         total_floor=LEASE_MAX_TOTAL_S, total_hard=LEASE_MAX_TOTAL_HARD_S)
+    if metadata.get("replayed"):
+        _publish_lease_moves(metadata)
+        return body
     return _publish_lease_reservation(resource_id, req, body, metadata, auth.owner_id)
 
 

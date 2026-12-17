@@ -927,3 +927,11 @@ CREATE TABLE IF NOT EXISTS delivery_catchups (
     through_id INTEGER NOT NULL,
     remaining INTEGER NOT NULL
 );
+-- Retain keys after lease cleanup. A NULL lease_id fences late admission.
+CREATE TABLE IF NOT EXISTS lease_requests (
+    owner_id TEXT NOT NULL,
+    request_key TEXT NOT NULL,
+    intent TEXT NOT NULL,
+    lease_id TEXT,
+    PRIMARY KEY (owner_id, request_key)
+);

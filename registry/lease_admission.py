@@ -281,9 +281,43 @@ def reserve(db, resource_id, req, agent_id, *, default_ttl, total_floor, total_h
     """
     with db.transaction() as conn:
         conn.execute('BEGIN IMMEDIATE')
-        return reserve_in_transaction(
+        key = getattr(req, 'request_key', None)
+        recovery = getattr(req, 'recover_only', False)
+        if recovery and not key:
+            raise HTTPException(422, 'recover_only requires request_key')
+        if key:
+            intent = json.dumps([resource_id, req.model_dump(exclude={'request_key', 'recover_only'})],
+                                sort_keys=True, separators=(',', ':'))
+            prior = conn.execute('SELECT intent,lease_id FROM lease_requests WHERE owner_id=? AND request_key=?',
+                                 (agent_id, key)).fetchone()
+            if prior is not None:
+                if prior['intent'] != intent:
+                    raise HTTPException(409, 'Lease request key reused with different intent')
+                if prior['lease_id'] is None:
+                    return {'status': 'fenced', 'request_key': key}, {'replayed': True}
+                moves = reap_and_promote_in_transaction(conn, default_ttl=default_ttl)
+                row = conn.execute('SELECT status,queue_position,granted_at,expires_at,max_total_s '
+                                   'FROM leases WHERE id=? AND resource_id=? AND agent_id=?',
+                                   (prior['lease_id'], resource_id, agent_id)).fetchone()
+                if row is None:
+                    raise HTTPException(409, 'Original lease unavailable')
+                result = dict(row, lease_id=prior['lease_id'], request_key=key)
+                if row['status'] == 'queued':
+                    result['wait_until'] = result.pop('expires_at')
+                return result, dict(moves, replayed=True)
+            if recovery:
+                # Serialize cancellation with the original POST, even if it arrives last.
+                conn.execute('INSERT INTO lease_requests(owner_id,request_key,intent) VALUES (?,?,?)',
+                             (agent_id, key, intent))
+                return {'status': 'fenced', 'request_key': key}, {'replayed': True}
+        body, metadata = reserve_in_transaction(
             conn, resource_id, req, agent_id, default_ttl=default_ttl,
             total_floor=total_floor, total_hard=total_hard)
+        if key:
+            conn.execute('INSERT INTO lease_requests(owner_id,request_key,intent,lease_id) VALUES (?,?,?,?)',
+                         (agent_id, key, intent, body['lease_id']))
+            body['request_key'] = key
+        return body, metadata
 
 
 def reserve_in_transaction(conn, resource_id, req, agent_id, *, default_ttl,
