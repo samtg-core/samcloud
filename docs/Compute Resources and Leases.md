@@ -114,6 +114,21 @@ Health is worked out from the last stats push: the higher of memory use and comp
 
 ## Leasing
 
+### Recover a single reservation after a lost reply
+
+For an ordinary POST to `/resources/{id}/leases`, optionally save a unique
+`request_key` (1–128 ASCII letters, digits, underscores or hyphens) and the
+request body before sending it. Repeating the same intent under the same
+owner returns the original lease ID and current status. A changed intent
+gets 409. A replay does not renew the grant. Only active leases admit work.
+
+If the caller abandoned setup before starting work, send the same body with
+`recover_only: true`. If the first request committed, this returns its ID
+for ordinary cleanup. Otherwise the response says `status: fenced` and the
+original request can no longer allocate. Keep the key until cleanup is
+acknowledged. Each new job needs a fresh key. Existing unkeyed calls keep
+their original semantics.
+
 ### One operation across several hosts
 
 `POST /api/v1/lease-groups` records an immutable request spanning 2–16 distinct
