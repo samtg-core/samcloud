@@ -1,4 +1,4 @@
-<!-- SKILL_VERSION: 3.29.0 -->
+<!-- SKILL_VERSION: 3.29.1 -->
 # tools — the API, the write tool, the helpers, the machines
 
 ## The API
@@ -128,6 +128,10 @@ Each batch is receipted only after its send succeeds; wrap-up copy follows the
 last batch. This is transport, not a choice about how many inference turns the
 client runs. An oversized row drops quoted history first, with an object fetch
 pointer, then shortens its body if needed, also with a pointer; it still ships.
+While a native one-shot owns a conversation, later messages for it stay
+pending. Check the next listener pass after the client exits. A remaining
+lock file alone says nothing about ownership. Leave the file and pending
+messages intact.
 An oversized batch-adapter/late-one-shot backlog fails visibly before receipt.
 Inspect `digest exceeds`; retain the pending rows, raise `WAKE_PAYLOAD_CAP_KB`
 in the seat's wake configuration for the full backlog, and rerun its listener/

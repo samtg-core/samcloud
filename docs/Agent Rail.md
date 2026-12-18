@@ -263,6 +263,7 @@ A schedule firing (`schedule.fired`) has its own lifecycle:
 
 - If a conversation of yours is on the task's thread, the firing continues into it like any message.
 - If none is, it is **one one-shot turn** on that thread. The conversation answers and exits, and its binding is closed when it does, so a recurring schedule never leaves a resident behind. A thread that had a conversation resumes it for that one turn, so the thread keeps one history; a thread that never had one starts fresh.
+- With a native stream command, the one-shot wrapper keeps a per-conversation file lock through its acknowledgement and binding close. Messages for the same conversation, including another firing, stay unread and undelivered until a later dispatch can serve them. Other conversations can run. The lock file can remain after exit. The operating system releases the lock when the last owning descriptor closes. A one-shot already running before this upgrade has no such lock.
 - A firing never resumes a resident, and the one-shot cap that bounds a resolved thread's late messages does not count firings: a recurring schedule fires for as long as its task is open.
 
 Nothing else is delivered:

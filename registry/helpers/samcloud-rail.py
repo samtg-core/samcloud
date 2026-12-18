@@ -73,7 +73,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-RAIL_VERSION = "3.19.0"   # A schedule firing is a turn that holds nothing (ticket 950).
+RAIL_VERSION = "3.19.1"   # Defer competing native launches during a one-shot.
 
 # ── config ───────────────────────────────────────────────────────────────────
 
@@ -1924,6 +1924,25 @@ def _row_owner(r: dict) -> str:
 
 # ── one-shot resume (closed thread, late message) ────────────────────────────
 
+def _oneshot_lock(sid: str) -> Path:
+    # Bind aliases of this conversation to the same inode. Never unlink a
+    # lock file on exit: another launcher could already be using it.
+    return STATE_DIR / ("oneshot-" + hashlib.sha256(sid.encode()).hexdigest() + ".lock")
+
+
+def _oneshot_busy(sid: str) -> bool:
+    try:
+        owner = _oneshot_lock(sid).open("r+b")
+    except FileNotFoundError:
+        return False
+    with owner:
+        try:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
 def start_oneshot(key: str, entry: dict, rows: list, thread_id) -> None:
     """A late message on a CLOSED thread whose object is resolved: resume
     the old conversation once, natively (`claude -p --resume`), answer,
@@ -1965,10 +1984,21 @@ def start_oneshot(key: str, entry: dict, rows: list, thread_id) -> None:
               f"-X POST {shlex.quote(API + '/notifications/ack')} "
               f"-d {shlex.quote(json.dumps({'ids': json.loads(ids), 'surface': 'wake'}))}"
               + close)
-    subprocess.Popen(["sh", "-c", script], env=_holder_env(entry["sid"]),
-                     start_new_session=True, cwd=HOLDER_CWD,
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL)
+    # dispatch.lock already serializes admission. Only the per-conversation
+    # lock follows a native one-shot through the client, ack and binding close.
+    # Closing the parent descriptor must not explicitly unlock the child's.
+    owner = _oneshot_lock(entry["sid"]).open("a+b") if STREAM_CMD else None
+    try:
+        if owner:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        subprocess.Popen(["sh", "-c", script], env=_holder_env(entry["sid"]),
+                         start_new_session=True, cwd=HOLDER_CWD,
+                         pass_fds=(owner.fileno(),) if owner else (),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    finally:
+        if owner:
+            owner.close()
     if STREAM_CMD:
         # Repeated late messages resume the same client mapping. A missing
         # mapping is an explicit client error, never a fresh conversation.
@@ -2229,6 +2259,11 @@ def _dispatch_batch(key: str, rows: list, reg: dict, defer_close: bool = False,
                     batch_closing=None) -> str:
     """Returns the verb used (for the log/report)."""
     entry = _resolve_entry(key, reg)
+    if STREAM_CMD and entry and entry.get("sid") and _oneshot_busy(entry["sid"]):
+        # A closed stream entry may still have an active scheduled client.
+        # Leave this batch pending before changing the binding or receipting.
+        dispatch_counts[key] = 0
+        return "idle"
     if STREAM_CMD and entry and entry.get("holder") not in ("stream", "oneshot"):
         raise RuntimeError("native stream requires explicit migration of this existing holder; no input sent")
     if not RUNTIME_STREAMS and rows and all(_informational_status(r) for r in rows):
