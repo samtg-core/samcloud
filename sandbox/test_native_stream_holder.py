@@ -314,6 +314,51 @@ class NativeHolder(unittest.TestCase):
                                                      "pid": 1})
         self.assertFalse(self.processes)
 
+    def test_running_scheduled_oneshot_defers_stream_and_next_schedule(self):
+        scheduled = dict(self.row(1), event_type="schedule.fired")
+        barrier = self.root / "continue"
+        command = self.rail._stream_command
+        def wait(*args, **kwargs):
+            return ["sh", "-c", 'until test -f "$1"; do sleep 0.05; done; shift; exec "$@"',
+                    "fixture", str(barrier), *command(*args, **kwargs)]
+        with patch.object(self.rail, "_stream_command", side_effect=wait):
+            self.assertEqual(self.rail.dispatch(self.key, [scheduled], self.reg), "oneshot")
+        self.assertIsNone(self.processes[0].poll())
+        original = json.loads(json.dumps(self.reg))
+        self.rail._object_open.return_value = True
+        for row in [self.row(2), dict(scheduled, id=3)]:
+            self.assertEqual(self.rail.dispatch(self.key, [row], self.reg), "idle")
+            self.assertEqual(self.rail.dispatch_counts[self.key], 0)
+            self.assertEqual(self.reg, original)
+        self.assertEqual(len(self.processes), 1)
+        self.assertEqual([b["ids"] for _,p,b in self.calls if p.endswith("/notifications/delivered")], [[1]])
+        barrier.touch()
+        self.assertEqual(self.processes[0].wait(8), 0)
+        stored = self.history()["stored"]
+        self.assertEqual(self.dispatch(2), "resume")
+        self.wait_for(lambda: len(self.history()["history"]) == 2)
+        self.assertEqual(self.history()["stored"], stored)
+        self.assertEqual([b["ids"] for _,p,b in self.calls if p.endswith("/notifications/delivered")], [[1],[2]])
+
+    def test_native_oneshot_lock_follows_conversation_and_dies_with_process_group(self):
+        self.rail._object_open.return_value = False
+        with patch.object(self.rail, "_stream_command", return_value=["sleep", "60"]):
+            self.assertEqual(self.dispatch(1), "oneshot")
+        launch = self.processes[0]
+        sid = self.reg[self.key]["sid"]
+        self.assertTrue(self.rail._oneshot_busy(sid))
+        self.assertFalse(self.rail._oneshot_busy(str(uuid.uuid4())))
+        # A second dispatch reads a fresh registry and can resolve an alias.
+        other = "thread-89"
+        reopened = {other: dict(self.reg[self.key], key=other)}
+        self.assertEqual(self.rail.dispatch(other, [self.row(2)], reopened), "idle")
+        self.assertEqual(len(self.processes), 1)
+        os.killpg(launch.pid, signal.SIGKILL)
+        launch.wait(8)
+        self.wait_for(lambda: not self.rail._oneshot_busy(sid))
+        self.assertEqual([b["ids"] for _,p,b in self.calls if p.endswith("/notifications/delivered")], [[1]])
+        self.assertFalse(any(p.endswith("/notifications/ack") for _,p,_ in self.calls))
+
     def test_two_late_oneshots_create_then_resume_not_two_conversations(self):
         self.rail._object_open.return_value = False
         self.assertEqual(self.dispatch(1), "oneshot")
