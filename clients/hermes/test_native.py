@@ -20,6 +20,12 @@ for line in sys.stdin:
         result = {"session_id":"live-a",
                   "stored_session_id":"stored-a" if p.get("follow_profile_config") is True else "unmarked"}
     elif method == "session.resume":
+        if p["session_id"] == "compressed" and p.get("omit_messages") is not True:
+            send({"id":r["id"], "error":{"code":4130,"message":"display history too large"}})
+            continue
+        if p["session_id"] == "oversized-active":
+            send({"id":r["id"], "error":{"code":4130,"message":"active history too large"}})
+            continue
         if p["session_id"] == "missing":
             send({"id":r["id"], "error":{"code":4007,"message":"session not found"}})
             continue
@@ -79,6 +85,16 @@ class NativeTest(unittest.TestCase):
         c = Conversation(self.gateway, "older-stored-session")
         self.assertEqual(c.stored_id, "older-stored-session")
         self.assertEqual(c.submit("hello")["target"], "live-r")
+
+    def test_compressed_session_resumes_without_display_transcript(self):
+        c = Conversation(self.gateway, "compressed")
+        self.assertEqual(c.stored_id, "compressed")
+        self.assertEqual(c.submit("follow up")["target"], "live-r")
+
+    def test_oversized_active_history_still_refused(self):
+        with self.assertRaises(RpcError) as raised:
+            Conversation(self.gateway, "oversized-active")
+        self.assertEqual(raised.exception.error["code"], 4130)
 
     def test_missing_resume_refused_without_new_conversation(self):
         with self.assertRaises(RpcError) as raised:
