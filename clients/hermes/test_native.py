@@ -23,6 +23,9 @@ for line in sys.stdin:
         if p["session_id"] == "compressed" and p.get("omit_messages") is not True:
             send({"id":r["id"], "error":{"code":4130,"message":"display history too large"}})
             continue
+        if p.get("omit_messages") is not True:
+            send({"id":r["id"], "error":{"code":-32602,"message":"unexpected transcript request"}})
+            continue
         if p["session_id"] == "oversized-active":
             send({"id":r["id"], "error":{"code":4130,"message":"active history too large"}})
             continue

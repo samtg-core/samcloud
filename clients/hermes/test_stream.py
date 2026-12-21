@@ -29,6 +29,9 @@ for line in sys.stdin:
         stored="native-first"
         result={"session_id":"live","stored_session_id":stored}
     elif method == "session.resume":
+        if p.get("omit_messages") is not True:
+            send(id=req["id"], error={"code":-32602,"message":"unexpected transcript request"})
+            continue
         stored=p["session_id"]
         if stored == "missing-native-draft":
             send(id=req["id"],error={"code":4007})
