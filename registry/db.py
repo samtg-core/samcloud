@@ -296,6 +296,15 @@ def _migrate(conn):
     if 'model' not in {r['name'] for r in conn.execute('PRAGMA table_info(lease_groups)')}:
         conn.execute('ALTER TABLE lease_groups ADD COLUMN model TEXT')
         conn.commit()
+    # Version 0 includes all pre-upgrade rows AND inserts by an older
+    # writer during a downgrade. Preserve their implicit promotion and
+    # renewal rules. Never infer the contract from a null expiry alone.
+    if 'timing_version' not in lease_columns:
+        conn.execute("ALTER TABLE leases ADD COLUMN timing_version INTEGER NOT NULL DEFAULT 0")
+        conn.commit()
+    if 'timing_version' not in {r['name'] for r in conn.execute('PRAGMA table_info(lease_groups)')}:
+        conn.execute("ALTER TABLE lease_groups ADD COLUMN timing_version INTEGER NOT NULL DEFAULT 0")
+        conn.commit()
     if "model" not in lease_columns:
         conn.execute("ALTER TABLE leases ADD COLUMN model TEXT")
         conn.commit()

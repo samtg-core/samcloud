@@ -162,7 +162,7 @@ import re as _re
 
 import db
 from lease_rollover import RolloverRequest, rollover as rollover_residency
-from lease_admission import reserve as reserve_lease
+from lease_admission import MAX_SECONDS, reserve as reserve_lease
 from lease_admission import (release as release_lease_rows, reap_and_promote as reap_leases,
                              queue_view as lease_queue_view, unsettled_view as lease_unsettled_view,
                              UNSETTLED as LEASE_UNSETTLED)
@@ -1068,20 +1068,17 @@ class LeaseRequest(StrictModel):
     memory_mb: Optional[int] = Field(default=None, strict=True, ge=0)
     exclusive: bool = False
     priority: str = "normal"
-    duration_s: Optional[int] = None        # null = indefinite
-    ttl_seconds: Optional[int] = None       # alias for duration_s; either works
-    # Two numbers with different jobs (#827). ttl_seconds says "how long before you
-    # should assume I died"; max_total_s says "the longest I could legitimately need
-    # this". Renewal extends within the second and never past it, so a short TTL buys
-    # liveness without capping honest work. Defaults to max(LEASE_MAX_TOTAL_S,
-    # effective ttl), which is what every caller that names only a TTL gets.
-    max_total_s: Optional[int] = None
+    # No timing obligation unless requested. An explicit TTL is renewable.
+    # An explicit total runs from grant and cannot be extended by renewal.
+    duration_s: Optional[int] = Field(default=None, strict=True, gt=0, le=MAX_SECONDS)
+    ttl_seconds: Optional[int] = Field(default=None, strict=True, gt=0, le=MAX_SECONDS)
+    max_total_s: Optional[int] = Field(default=None, strict=True, gt=0, le=MAX_SECONDS)
     # The queue (0.12.98). With wait_s, a request the resource cannot grant now is
     # queued for that many seconds and promoted in order when the bytes free; the
     # response says `queued` and the position. Without it the refusal is a 409 as
     # before — except a shared request over the bytes, which queued before this
-    # field existed and still does, bounded by the registry default wait.
-    wait_s: Optional[int] = Field(default=None, strict=True, ge=0)
+    # field existed and still does, without a deadline unless requested.
+    wait_s: Optional[int] = Field(default=None, strict=True, ge=0, le=MAX_SECONDS)
     # No deadline: no layer defaults to a timeout.
     # `wait: true` without `wait_s` queues the request with no `wait_until`: the row
     # leaves the queue by promotion or by its holder's DELETE, never by the clock. With
@@ -1094,20 +1091,15 @@ class LeaseRequest(StrictModel):
 
 
 class LeaseRenew(StrictModel):
-    # REQUIRED on purpose. Defaulting it would have to mean either the exclusive
-    # default (silently shortening a lease whose holder omitted the field) or the
-    # span the lease was granted with, which is lost after the first renewal
-    # unless it is stored. A holder restating what it wants infers nothing (#827).
-    ttl_seconds: int
+    ttl_seconds: int = Field(strict=True, gt=0, le=MAX_SECONDS)
 
 
 class LeaseGroupMember(StrictModel):
     resource_id: str = Field(min_length=1, max_length=256)
     service_id: Optional[str] = None
     memory_mb: Optional[int] = Field(default=None, strict=True, ge=0)
-    # Explicit renewable member lifetime. No group or assembly deadline.
-    ttl_seconds: int = Field(strict=True, gt=0)
-    max_total_s: Optional[int] = Field(default=None, strict=True, gt=0)
+    ttl_seconds: Optional[int] = Field(default=None, strict=True, gt=0, le=MAX_SECONDS)
+    max_total_s: Optional[int] = Field(default=None, strict=True, gt=0, le=MAX_SECONDS)
 
 
 class LeaseGroupRequest(StrictModel):
@@ -9902,16 +9894,16 @@ def api_index():
                 "delete": {"method": "DELETE", "path": "/api/v1/resources/{id}", "auth": "scoped"},
             },
             "leases": {
-                "request": {"method": "POST", "path": "/api/v1/resources/{id}/leases", "auth": "scoped", "description": "The resource's device must be in your scope (device:<id>, or a group that holds it). Outside scope is 404, not 403: the resource does not exist from there. A service token sees the resources of its own service's device and leases them as that service (service_id defaults to it; another is 403). Request lease — 200 granted, 200 queued (status: queued, queue_position, wait_until), 409 refused. wait_s joins the queue instead of taking a 409 (held, exclusive-over-active, queue_ahead) and is how long you will wait; a shared request over the bytes queues without it, bounded by the registry default (3600 s). wait: true with no wait_s joins with no deadline (wait_until null): the row leaves the queue by promotion or by its own DELETE, never by the clock, and renew on it changes nothing. The queue is promoted in order (priority, then arrival) inside the transaction that frees the bytes; strict head of line, so a newcomer that would fit does not pass a waiter that does not (409 queue_ahead without wait_s). A request larger than the resource is 409 exceeds_capacity, never queued. memory_mb is optional/null or a strict non-negative integer; true, string numbers (such as \"100\"), fractions (such as 1.5) and negative values are 422. The optional model names the exact offering or lane alias in lease readbacks and events. An unregistered service_id is 422 (omit it to lease as yourself). Other 409 detail.code values: invalid_existing_allocation (malformed active memory claim), invalid_resource_capacity (malformed declared capacity). A resource whose allocation_mode is exclusive grants an exclusive lease whether or not you ask for one, and at most one at a time"},
+                "request": {"method": "POST", "path": "/api/v1/resources/{id}/leases", "timing_version": 1, "auth": "scoped", "description": "The resource's device must be in your scope (device:<id>, or a group that holds it). Outside scope is 404, not 403: the resource does not exist from there. A service token sees the resources of its own service's device and leases them as that service (service_id defaults to it; another is 403). Request lease — 200 granted, 200 queued (status: queued, queue_position, wait_until), 409 refused. wait_s joins the queue instead of taking a 409 (held, exclusive-over-active, queue_ahead) and is how long you will wait; a shared request over the bytes queues without it, without a wait deadline. Shared and exclusive grants have no expiry unless requested. ttl_seconds (alias duration_s) sets a renewable heartbeat, max_total_s sets a deadline from grant, both apply the earlier limit. Release explicitly after cleanup. wait: true with no wait_s joins with no deadline (wait_until null): the row leaves the queue by promotion or by its own DELETE, never by the clock, and renew on it changes nothing. The queue is promoted in order (priority, then arrival) inside the transaction that frees the bytes; strict head of line, so a newcomer that would fit does not pass a waiter that does not (409 queue_ahead without wait_s). A request larger than the resource is 409 exceeds_capacity, never queued. memory_mb is optional/null or a strict non-negative integer; true, string numbers (such as \"100\"), fractions (such as 1.5) and negative values are 422. The optional model names the exact offering or lane alias in lease readbacks and events. An unregistered service_id is 422 (omit it to lease as yourself). Other 409 detail.code values: invalid_existing_allocation (malformed active memory claim), invalid_resource_capacity (malformed declared capacity). A resource whose allocation_mode is exclusive grants an exclusive lease whether or not you ask for one, and at most one at a time"},
                 "release": {"method": "DELETE", "path": "/api/v1/leases/{id}", "auth": "any", "description": "Holder or admin. Releasing commits together with the promotion of the waiters that now fit; the response names them (promoted) and each promotion publishes lease.granted with promoted:true. A queued request released by its requester leaves the queue as status cancelled On a hold resource the same call on an expired holder is the settlement (status: settled, event lease.settled) and the queue moves then. The release reaps first, inside its transaction: a waiter past its deadline is never resurrected by it."},
                 "get": {"method": "GET", "path": "/api/v1/leases/{id}", "auth": "scoped", "description": "One lease with its live queue_position while queued; hidden (404) outside the scope of its resource's device. status is one of active, queued, expired (expiry_reason ttl_expired: the holder stopped renewing, not proof its processes exited; wait_expired: a waiter ran out of wait), released (a holder gave it back), cancelled (a waiter left). Re-read after a lost reply: the row is the truth, and a repeated DELETE is idempotent"},
                 "wait": {"method": "GET", "path": "/api/v1/leases/{id}/wait?timeout_s=30", "auth": "scoped", "description": "Long-poll a queued lease: answers when it leaves the queue (active, expired, released) or after timeout_s (max 120) with the row as it is then and waiting:true. One request worker per waiter — for a few shell clients per host, not a fleet of pollers. The served helper `sc-lease acquire` wraps request + wait"},
-                "renew": {"method": "POST", "path": "/api/v1/leases/{id}/renew", "auth": "any", "description": "Extend in place — body {ttl_seconds} required; holder or admin; never shortens; 404 once expired; on a queued lease it extends the wait deadline (reason: waiting) and grants nothing; capped at the lease's max_total_s from granted_at (set at grant; default max(1800, ttl), hard limit 21600); response names its reason (extended/at_ceiling/ttl_below_granted/indefinite)"},
+                "renew": {"method": "POST", "path": "/api/v1/leases/{id}/renew", "auth": "any", "description": "Extend in place — body {ttl_seconds} required; holder or admin; never shortens; 404 once expired; on a queued lease it extends the wait deadline (reason: waiting) and grants nothing; capped at the lease's max_total_s from granted_at only when explicitly set; response names its reason (extended/at_ceiling/ttl_below_granted/indefinite)"},
                 "rollover": {"method": "POST", "path": "/api/v1/leases/{id}/rollover", "auth": "holder/admin and resource manager", "description": "Explicit atomic replacement of a finite shared positive-memory allocation; same holder/resource/bytes, body {key,ttl_seconds}; persisted key required, conflicting replay is 409. TTL cannot exceed the predecessor exposure bound. Exclusive/job renewal ceilings unchanged; replay returns replacement's current state, never resurrects it"},
                 "list": {"method": "GET", "path": "/api/v1/leases", "description": "List leases (filter by resource, service, status)"},
             },
             "lease_groups": {
-                "create": {"method": "POST", "path": "/api/v1/lease-groups", "auth": "all member resources visible", "description": "Stable request_key and ordered members: resource_id, explicit ttl_seconds, optional memory_mb/service_id/max_total_s. Exclusive normal-priority ordinary host queues, HOLD required, no group deadline. Only one acquiring/occupying group at a time; pending groups FIFO without leases."},
+                "create": {"method": "POST", "path": "/api/v1/lease-groups", "auth": "all member resources visible", "description": "Stable request_key and ordered members: resource_id and optional memory_mb/service_id/ttl_seconds/max_total_s. Exclusive normal-priority ordinary host queues, HOLD required, no group deadline. Only one acquiring/occupying group at a time; pending groups FIFO without leases."},
                 "get": {"method": "GET", "path": "/api/v1/lease-groups/{id}", "auth": "owner/admin or all members visible", "description": "Read partial ownership, generation and exact cleanup/settlement receipts. Never acquire on read."},
                 "events": {"method": "GET", "path": "/api/v1/lease-groups/{id}/events", "auth": "same as group read", "description": "Durable event history: after sequence, limit 1-500 (default 100). Reconcile after SSE reconnect."},
                 "member_authority": {"method": "GET", "path": "/api/v1/lease-groups/{id}/members/{lease_id}/authority", "auth": "exact member resource visible", "description": "Host-local, non-cacheable generation and exact lease projection. All-members admission plus own lease authority at observed_at; hides other hosts, intent and evidence. Never acquires, renews or releases. Providers pin generation and re-read before using it; existing lease.group_changed events wake only affected hosts."},
@@ -12411,52 +12403,10 @@ def list_resources(device_id: str = None, type: str = None, provider: str = None
     return result
 
 
-# An exclusive lease with no duration used to be granted with `expires_at` NULL.
-# "null = indefinite" is honest for a memory reservation and catastrophic for a
-# mutex: 2026-09-25 00:05Z, lease_2c50d13a01b120ac on
-# claude-services/gpu-pool — exclusive, no expiry, so nothing could ever
-# expire it. Had its holder died, the pool would have been closed to every caller
-# until a person released it by hand, which is an unbounded outage rather than the
-# bounded one #827 was filed about. A shared lease keeps "indefinite"; an
-# exclusive one gets a TTL whether or not its caller thought to ask.
-#
-# 120s is short on purpose: it is the window a DEAD holder costs, and the holder
-# is expected to renew (#827 P3) rather than to have asked for longer. The absolute
-# ceiling on renewals is LEASE_MAX_TOTAL_S, just below.
-# NAME IT CAREFULLY: this is the TTL applied when an exclusive lease asks for
-# NONE. It is not "the default TTL of every exclusive lease" — that is stage (b)
-# of #827 P3, which drops what callers who DO name a TTL get, and must not land
-# before every holder renews. Measured on the gateway across four days to
-# 2026-09-27: 35 of 514 pool leases ran over 120s (15 of 92 on the 27th alone,
-# max 1500.3s), and every one of them names its own TTL, so this change touches
-# none of them.
-#
-# The one behaviour it does change: a caller that took an exclusive lease with no
-# expiry and worked for longer than 120s used to keep it forever and now loses it.
-# That is the trade — an unbounded outage for a bounded interruption — and the
-# `lease.ttl_defaulted` audit rows are how such a caller gets found rather than
-# guessed at.
+# Compatibility with version 0 leases and group intents only. The terms
+# accepted before upgrade stay in force, including on delayed promotions.
 EXCLUSIVE_DEFAULT_TTL_S = 120
-
-# The absolute limit on a lease, counted from `granted_at` and NOT extendable by
-# renewing. Renewal without a ceiling turns "bounded by TTL" into "unbounded while
-# the process lives", and a live-but-stalled holder is a measured shape rather than
-# a hypothetical: 2026-09-27 14:17, a gateway held the pool for the full 1500s while
-# its generation was wedged, and would have answered every heartbeat (#827 P3a).
-#
-# CONSTRAINT: at or above the gateway's EXO_GENERATE_TIMEOUT (1500s) plus margin. A
-# real request ran 1500.3s on 2026-09-27 — one of 514 pool leases measured over
-# four days, not imagined — so 1800 leaves 300s. If this has to come down,
-# EXO_GENERATE_TIMEOUT comes down first, or a legitimate long generation loses its
-# lease mid-answer.
 LEASE_MAX_TOTAL_S = 1800
-
-# And a hard limit on what a caller may ask for. Without one, `max_total_s` undoes
-# the ceiling it implements: any caller could send 10**9 and renew forever, which is
-# P3a's "a live-but-stalled holder cannot hold the resource indefinitely" defeated by
-# one field. 21600 (6h) covers the longest legitimate hold we have — a 5400s turn —
-# with room, and is clamped rather than refused so a caller asking for too much still
-# works, audited as `lease.max_total_clamped` naming it.
 LEASE_MAX_TOTAL_HARD_S = 21600
 
 
@@ -12975,22 +12925,10 @@ def _publish_lease_reservation(resource_id, req, body, metadata, actor):
                         'queue_position': body['queue_position'],
                         'wait_until': body['wait_until']})
         return body
-    max_total_clamped = metadata['max_total_clamped']
-    ttl_defaulted = metadata['ttl_defaulted']
-
     db.audit(actor, "lease.granted", lease_id,
-             {"resource_id": resource_id, "memory_mb": req.memory_mb})
-    if max_total_clamped:
-        db.audit(actor, "lease.max_total_clamped", lease_id,
-                 {"resource_id": resource_id, "service_id": req.service_id,
-                  "asked_for_s": max_total_clamped,
-                  "granted_s": LEASE_MAX_TOTAL_HARD_S,
-                  "why": "max_total_s above the registry hard limit"})
-    if ttl_defaulted:
-        db.audit(actor, "lease.ttl_defaulted", lease_id,
-                 {"resource_id": resource_id, "service_id": req.service_id,
-                  "ttl_seconds": EXCLUSIVE_DEFAULT_TTL_S,
-                  "why": "exclusive lease requested with no duration"})
+             {"resource_id": resource_id, "memory_mb": req.memory_mb,
+              "ttl_seconds": req.effective_duration_s(), "max_total_s": body["max_total_s"],
+              "expires_at": body["expires_at"]})
 
     _emit_lease("lease.granted", lease_id,
                    {"lease_id": lease_id, "resource_id": resource_id,
@@ -13068,22 +13006,23 @@ def renew_lease(lease_id: str, req: LeaseRenew, auth: AuthContext = Depends(get_
 
     now = datetime.now(timezone.utc)
     ttl = max(1, int(req.ttl_seconds))
+    max_total = lease.get("max_total_s")
+    if not lease["timing_version"] and max_total is None:
+        max_total = LEASE_MAX_TOTAL_S
     was = lease.get("expires_at")
     if not was:
-        # An indefinite lease has nothing to renew, and a shared one may still be
-        # indefinite. Saying so beats inventing an expiry nobody asked for.
+        # A heartbeat never introduces an expiry on an open-ended grant.
         return {"lease_id": lease_id, "status": "active",
                 "granted_at": lease.get("granted_at"), "expires_at": None,
                 "extended_by_s": 0, "capped": False, "reason": "indefinite",
-                "max_total_s": int(lease.get("max_total_s") or LEASE_MAX_TOTAL_S),
+                "max_total_s": max_total,
                 "note": "indefinite lease — nothing to renew"}
 
     granted = datetime.fromisoformat(lease["granted_at"])
-    # The row's own ceiling. NULL on any lease granted before the column existed, and
-    # the registry default is the right answer for those.
-    max_total = int(lease.get("max_total_s") or LEASE_MAX_TOTAL_S)
-    ceiling = granted + timedelta(seconds=max_total)
-    target = min(now + timedelta(seconds=ttl), ceiling)
+    ceiling = granted + timedelta(seconds=max_total) if max_total is not None else None
+    target = now + timedelta(seconds=ttl)
+    if ceiling is not None:
+        target = min(target, ceiling)
     current = datetime.fromisoformat(was)
     # Never shorten. A caller passing a small ttl would otherwise hand an
     # exclusive resource away early, which is the failure this removes. A holder
@@ -13148,7 +13087,7 @@ def renew_lease(lease_id: str, req: LeaseRenew, auth: AuthContext = Depends(get_
     # too-small renewal ttl: a correct message for the wrong reason.
     if extended:
         reason = "extended"
-    elif target >= ceiling:
+    elif ceiling is not None and target >= ceiling:
         reason = "at_ceiling"
     else:
         reason = "ttl_below_granted"
@@ -13162,7 +13101,7 @@ def renew_lease(lease_id: str, req: LeaseRenew, auth: AuthContext = Depends(get_
         # A caller logging a renewal has to be able to tell that from a real
         # extension, or a renewal that does nothing reads like one that worked —
         # which is the shape of every defect this crew found on 2026-09-27.
-        "capped": target >= ceiling,
+        "capped": ceiling is not None and target >= ceiling,
         "reason": reason,
         "max_total_s": max_total,
     }

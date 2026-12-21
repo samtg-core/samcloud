@@ -89,6 +89,13 @@ def test_retried_calls_carry_a_time_limit_and_no_bearer(tmp_path):
     assert '-m 60' in calls[0] and 'Bearer' not in calls[0]
 
 
+def test_hold_stops_on_an_open_grant_without_releasing(tmp_path):
+    answer = '200 {"lease_id":"L1","status":"active","reason":"indefinite","expires_at":null}'
+    r, calls = run(tmp_path, [answer], 'hold', 'L1')
+    assert r.returncode == 0 and 'release after cleanup' in r.stderr
+    assert len(calls) == 1 and '/leases/L1/renew' in calls[0]
+
+
 def test_hold_survives_a_renew_with_no_answer(tmp_path):
     r, calls = run(tmp_path, ['000', '502 bad', '200 {}', '404 {"detail":"Lease L1 not found","status":"released"}'],
                    'hold', 'L1', '--ttl', '30', '--every', '1')
@@ -136,3 +143,25 @@ def test_acquire_waits_on_original_lease_after_observer_limit(tmp_path):
     assert len(calls) == 3
     assert '-X POST ' in calls[0]
     assert all('-X GET http://registry.invalid/api/v1/leases/L1/wait?' in line for line in calls[1:])
+
+
+def test_acquire_open_lease_has_no_implicit_timing_parameters(tmp_path):
+    args = ('acquire', 'box/gpu', '--exclusive', '--wait')
+    answer = '200 {"lease_id":"L1","status":"active","expires_at":null,"max_total_s":null}'
+    r, calls = run(tmp_path, [answer], *args)
+    assert r.returncode == 0 and r.stdout.strip() == 'L1'
+    assert 'no expiry' in r.stderr and 'release after cleanup' in r.stderr
+    assert len(calls) == 1
+    assert 'ttl_seconds' not in calls[0] and 'max_total_s' not in calls[0] and 'wait_s' not in calls[0]
+
+
+@pytest.mark.parametrize("receipt", [
+    '200 {"lease_id":"L2","status":"active","reason":"indefinite","expires_at":null}',
+    '200 {"lease_id":"L1","status":"active","reason":"indefinite"}',
+    '200 {"lease_id":"L1","status":"active","reason":"indefinite","expires_at":""}',
+])
+def test_unverified_indefinite_receipt_cannot_stop_a_hold(tmp_path, receipt):
+    answers = [receipt, '404 {"detail":"Lease L1 not found"}']
+    r, calls = run(tmp_path, answers, 'hold', 'L1', '--every', '1')
+    assert r.returncode == 0 and len(calls) == 2
+    assert 'unexpected renewal receipt' in r.stderr

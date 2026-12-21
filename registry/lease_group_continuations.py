@@ -13,7 +13,7 @@ import secrets
 from fastapi import HTTPException
 
 import lease_groups as groups
-from lease_admission import holds_on_expiry, occupying
+from lease_admission import first_expiry, holds_on_expiry, occupying
 
 
 def _intent(request):
@@ -28,7 +28,7 @@ def _intent(request):
 def _predecessors(conn, group, proof, *, total_floor, total_hard, now):
     members = groups._members(conn, group['id'])
     intent = json.loads(group['intent_json'])
-    groups._validate_resources(conn, intent, total_hard)
+    groups._validate_resources(conn, intent)
     supplied = {item['lease_id']: item for item in proof}
     if (len(supplied) != len(proof) or len(members) != len(intent['members'])
             or set(supplied) != {m['lease_id'] for m in members}):
@@ -39,12 +39,16 @@ def _predecessors(conn, group, proof, *, total_floor, total_hard, now):
         resource = conn.execute('SELECT * FROM resources WHERE id=?',
                                 (member['resource_id'],)).fetchone()
         ttl = requested['ttl_seconds']
-        bound = min(max(requested['max_total_s'] or 0, ttl, total_floor), total_hard)
+        bound = requested['max_total_s']
+        if not group['timing_version']:
+            bound = min(max(bound or 0, ttl, total_floor), total_hard)
+        if not lease or lease['timing_version'] != group['timing_version'] or (ttl is None and bound is None):
+            raise HTTPException(409, 'Only a timed member can expire')
         try:
             granted = datetime.fromisoformat(lease['granted_at'])
             expiry = datetime.fromisoformat(lease['expires_at'])
             expired = (granted < expiry <= now
-                       and expiry <= granted + timedelta(seconds=bound))
+                       and (bound is None or expiry <= granted + timedelta(seconds=bound)))
         except (TypeError, ValueError):
             expired = False
         if (not lease or not resource or not holds_on_expiry(resource)
@@ -130,25 +134,26 @@ def continue_after_cleanup(db, group_id, request, actor, *, default_ttl, total_f
         intent = {**intent, 'request_key': request['request_key']}
         canonical = groups._json(intent)
         conn.execute('INSERT INTO lease_groups(id,owner_id,request_key,intent_sha256,intent_json,model,'
-                     "phase,created_at,updated_at) VALUES (?,?,?,?,?,?,'admitted',?,?)",
+                     "phase,created_at,updated_at,timing_version) VALUES (?,?,?,?,?,?,'admitted',?,?,?)",
                      (successor, group['owner_id'], request['request_key'],
-                      hashlib.sha256(canonical.encode()).hexdigest(), canonical, group['model'], at, at))
+                      hashlib.sha256(canonical.encode()).hexdigest(), canonical, group['model'], at, at,
+                      group['timing_version']))
         for member, wanted, lease, _proof in checked:
             ident = 'lease_' + secrets.token_hex(8)
-            expires = (now + timedelta(seconds=lease['ttl_s'])).isoformat()
+            expires = first_expiry(now, lease['ttl_s'], lease['max_total_s'])
             conn.execute('INSERT INTO leases(id,resource_id,service_id,agent_id,model,memory_mb,exclusive,'
-                         'priority,status,granted_at,expires_at,created_at,max_total_s,ttl_s) '
-                         "VALUES (?,?,?,?,?,?,1,'normal','active',?,?,?,?,?)",
+                         'priority,status,granted_at,expires_at,created_at,max_total_s,ttl_s,timing_version) '
+                         "VALUES (?,?,?,?,?,?,1,'normal','active',?,?,?,?,?,?)",
                          (ident, lease['resource_id'], lease['service_id'], lease['agent_id'],
-                          lease['model'], lease['memory_mb'], at, expires, at, lease['max_total_s'], lease['ttl_s']))
+                          lease['model'], lease['memory_mb'], at, expires, at, lease['max_total_s'], lease['ttl_s'],
+                          group['timing_version']))
             conn.execute('INSERT INTO lease_group_members(group_id,ordinal,resource_id,lease_id) '
                          'VALUES (?,?,?,?)', (successor, member['ordinal'], member['resource_id'], ident))
             req = groups.MemberRequest(**{key: wanted[key] for key in
                 ('service_id', 'memory_mb', 'ttl_seconds', 'max_total_s')})
             body = {'lease_id': ident, 'status': 'active', 'granted_at': at,
                     'expires_at': expires, 'max_total_s': lease['max_total_s']}
-            effects.reservations.append((lease['resource_id'], req, body,
-                                         {'max_total_clamped': None, 'ttl_defaulted': False}))
+            effects.reservations.append((lease['resource_id'], req, body, {}))
         conn.execute('INSERT INTO lease_group_continuations VALUES(?,?,?,?,?,?)',
                      (group_id, successor, digest, raw, actor, at))
         groups._event(conn, group_id, 'lease_group.continued', effects, successor_id=successor)

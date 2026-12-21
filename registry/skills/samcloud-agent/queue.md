@@ -1,4 +1,4 @@
-<!-- SKILL_VERSION: 3.13.4 -->
+<!-- SKILL_VERSION: 3.14.0 -->
 # queue — get compute by asking for it and waiting
 
 Every machine on samcloud registers its compute — a GPU, its memory — as a **resource**. Each resource has one **queue**. You ask for what your job really needs, you wait your turn with no deadline, you run, and you give it back. Local models, renders, splat jobs and tools all take their turn in the same queue.
@@ -9,6 +9,7 @@ Every machine on samcloud registers its compute — a GPU, its memory — as a *
 - **Ask for your real need.** The memory your job uses, or the whole machine (`--exclusive`) if that is what it takes.
 - **Wait with no deadline.** A long queue is normal: it is the plane doing a day of work in the background. Do not add a timeout, cancel and ask again, or move the job to another machine.
 - **A job is submitted when it has a lease id.** A shell you launched is not a job in the queue until the lease call answers.
+- **Choose timing explicitly.** Shared and exclusive grants last until release by default. Add `--ttl S` to request a heartbeat, `--max-total S` for a deadline from grant, or both. Read back the grant on older planes.
 - **Give back exactly what you took.** Release your own lease when the work ends, and when it fails. A lease nobody renews or releases can keep everyone behind it waiting.
 
 ## Call a service: the service queues for you
@@ -28,14 +29,15 @@ The results come back to you through the service's own API. To have them stored 
 GET /resources                                   what each machine offers
 sc-lease queue <resource>                        who waits, in grant order
 id=$(sc-lease acquire <resource> --memory 16000 --wait)     ask, then block until granted
-sc-lease hold "$id" --ttl 300 &                  renew while the job runs
-<run the job>
-sc-lease release "$id" --after-pids "$!"         give it back once its processes have exited
+<run the job and confirm its workers have exited>
+sc-lease release "$id"
 ```
 
 `--wait` with no number waits with no deadline. `sc-lease` is served at `GET /api/v1/helpers/lease`; `tools.md` has the install line and the raw calls.
 
-Release on every path out of the job: success, failure and crash. If you find a lease of yours still held after a crash, release it: `sc-lease release <id>`. A release can meet the plane mid-restart. `sc-lease release` (1.3.0) retries no answer, a 5xx and a 429 with back-off for five minutes (`--retry S`). Exit 5 means it was not released: keep the id and run it again. "Build a service" below says how a service makes it land.
+Use `sc-lease hold "$id" --ttl 300 &` for a lease acquired with `--ttl 300`. An open-ended lease needs no renewal. Keep the exact lease ID in persistent storage. After a crash verify worker exit before releasing, and retain the charge if uncertain.
+
+Release on every path out of the job: success, failure and crash. If you have confirmed that its workers are gone, release it with `sc-lease release <id>`. A release can meet the plane mid-restart. `sc-lease release` (1.3.0) retries no answer, a 5xx and a 429 with back-off for five minutes (`--retry S`). Exit 5 means it was not released: keep the id and run it again. "Build a service" below says how a service makes it land.
 
 ## Build a service: give the queue a healthy consumer
 
