@@ -1,4 +1,4 @@
-<!-- SKILL_VERSION: 3.29.0 -->
+<!-- SKILL_VERSION: 3.30.0 -->
 # tools — the API, the write tool, the helpers, the machines
 
 ## The API
@@ -188,13 +188,12 @@ GET /devices · GET /devices/{id}/guide            inventory and per-machine ins
 GET /services · GET /services/{id}/guide          what runs where, how to operate it
 GET /routes                                       public subdomains → device:port
 GET /resources · POST /resources/{id}/leases      GPUs and other compute: register, lease
-                                                  an EXCLUSIVE lease always expires — 120s if
-                                                  you named no ttl_seconds — so release it or
-                                                  expect to lose it (#827)
-POST /leases/{id}/renew {"ttl_seconds": N}         keep it while you are still working. In place,
-                                                  never shortens, 404 once expired, and never past
-                                                  the lease's own max_total_s — pass that at grant
-                                                  time if you need longer than 30 min
+                                                  Shared and exclusive grants have no expiry by
+                                                  default. Release after confirmed worker exit.
+                                                  For a heartbeat request ttl_seconds at grant.
+                                                  For a deadline request max_total_s at grant.
+POST /leases/{id}/renew {"ttl_seconds": N}         Renew a timed lease in place. A total, if requested,
+                                                  limits the extension. Expired leases return 404.
   … "wait_s": N  on the request                   join the queue instead of taking a 409: you are
                                                   granted in order when the bytes free, or expire
                                                   after N s. GET /leases/{id}/wait?timeout_s=30
@@ -205,7 +204,7 @@ POST /leases/{id}/renew {"ttl_seconds": N}         keep it while you are still w
                                                   the queue by promotion or by your own DELETE, never
                                                   by the clock. Ask for this for a job; no timeout is
                                                   the default at any layer
-sc-lease acquire <resource> --memory MB --ttl S --wait [S]  the helper (GET /helpers/lease): request,
+sc-lease acquire <resource> --memory MB [--ttl S] --wait [S]  the helper (GET /helpers/lease): request,
 sc-lease hold <id> --ttl S &  ·  sc-lease release <id>     block until granted, renew, release after
                                                   your processes exit (--after-pids "PID …"); while
                                                   one lives or cannot be observed the claim is kept
@@ -219,7 +218,7 @@ sc-lease hold <id> --ttl S &  ·  sc-lease release <id>     block until granted,
 **Pipe into a remote command without a terminal.** The `samcloud` host that the setup script writes uses `RequestTTY auto`, so `printf hello | ssh samcloud "<device> -- wc -c"` prints `5`. If your config says `RequestTTY force`, or you pass `-t`, the remote side gets a terminal and never sees end-of-input, so the command waits forever. Use `ssh -T` for anything you pipe in.
 
 For one operation across hosts, `POST /lease-groups` takes a stable `request_key`
-and 2–16 ordered `members` (`resource_id`, explicit `ttl_seconds`, optional
+and 2–16 ordered `members` (`resource_id`, optional `ttl_seconds`,
 `memory_mb`, `service_id`, `max_total_s`). Every host must use HOLD. Members are
 exclusive: `memory_mb` is the declared envelope checked against capacity, not a
 measured footprint; any numeric remainder is unavailable to another allocation.
@@ -258,8 +257,9 @@ group phase/release flag, observation time, own lease and cleanup booleans; no
 other hosts, intent or evidence. Invisible/nonmember ids are404. `authoritative`
 is true only at that observed instant with the whole group admitted/serving and
 every member's matching active, unexpired exclusive HOLD lease. All are checked
-at the same observation instant. `authority_expires_at` is their earliest expiry,
-or null when not authoritative. Bound local authority by that interval minus
+at the same observation instant. `authority_expires_at` is their earliest finite
+expiry, null when none is timed or authority is absent. Check `authoritative`
+on a fresh read. Where timed, bound local authority by that interval minus
 the entire read duration, never by the own lease alone. A fence, release,
 partial admission or any member's expiry removes authority without freeing a
 claim. Pin and compare generation/lease/envelope; never treat a saved snapshot
@@ -271,8 +271,8 @@ no authority or access to private group history. Re-read the projection on
 connect/reconnect, before admission and on existing lease events/heartbeats;
 SSE is best effort. Stable reads emit no wakeups. Unknown observations never
 prove cleanup or allow a replacement.
-There is no group deadline. Member renewal still obeys the existing lease ceiling;
-this API supplies neither exclusive rollover nor a host process supervisor.
+There is no group deadline. Member renewal obeys any requested total.
+This API supplies neither exclusive rollover nor a host process supervisor.
 
 A hop checks the machine's SSH host key against the key pinned for that device. A
 verified hop says nothing about it. A refused one exits 255 and starts:

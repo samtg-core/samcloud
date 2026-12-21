@@ -41,7 +41,7 @@ class Effects:
 class MemberRequest:
     service_id: str | None
     memory_mb: int | None
-    ttl_seconds: int
+    ttl_seconds: int | None
     max_total_s: int | None
     model: str | None = None
     exclusive: bool = True
@@ -147,7 +147,7 @@ def _generation(group, expected):
                                   'generation': group['generation']})
 
 
-def _validate_resources(conn, intent, total_hard):
+def _validate_resources(conn, intent):
     devices = set()
     for member in intent['members']:
         resource = conn.execute('SELECT * FROM resources WHERE id=?',
@@ -163,8 +163,6 @@ def _validate_resources(conn, intent, total_hard):
         if member['memory_mb'] and member['memory_mb'] > capacity_of(resource):
             raise HTTPException(409, {'code': 'exceeds_capacity',
                                       'resource_id': member['resource_id']})
-        if member['ttl_seconds'] > total_hard:
-            raise HTTPException(422, 'Member TTL exceeds the registry renewal ceiling')
         if member['service_id'] and not conn.execute('SELECT 1 FROM services WHERE id=?',
                                                       (member['service_id'],)).fetchone():
             raise HTTPException(422, 'A member service_id is not registered')
@@ -177,7 +175,7 @@ def _advance(conn, group_id, effects, *, default_ttl, total_floor, total_hard):
     if group['phase'] == 'uncertain':
         raise HTTPException(409, 'Reconcile and release the uncertain group before a new acquisition')
     intent = json.loads(group['intent_json'])
-    _validate_resources(conn, intent, total_hard)
+    _validate_resources(conn, intent)
     if group['phase'] == 'pending':
         active = conn.execute("SELECT id FROM lease_groups WHERE phase IN "
                               "('acquiring','admitted','serving','releasing','uncertain')").fetchone()
@@ -198,7 +196,8 @@ def _advance(conn, group_id, effects, *, default_ttl, total_floor, total_hard):
                                for key in ('service_id', 'memory_mb', 'ttl_seconds', 'max_total_s')})
         body, metadata = reserve_in_transaction(
             conn, member['resource_id'], req, group['owner_id'], default_ttl=default_ttl,
-            total_floor=total_floor, total_hard=total_hard)
+            total_floor=total_floor, total_hard=total_hard,
+            timing_version=group['timing_version'])
         conn.execute('UPDATE lease_group_members SET lease_id=? WHERE group_id=? AND ordinal=?',
                      (body['lease_id'], group_id, member['ordinal']))
         effects.reservations.append((member['resource_id'], req, body, metadata))
@@ -257,12 +256,12 @@ def create(db, intent, owner_id, *, model=None, default_ttl, total_floor, total_
                 raise HTTPException(409, {'code': 'group_key_conflict'})
             _refresh(conn, effects, default_ttl)
             return _view(conn, old['id']), effects
-        _validate_resources(conn, intent, total_hard)
+        _validate_resources(conn, intent)
         _refresh(conn, effects, default_ttl)
         group_id = 'group_' + secrets.token_hex(12)
         at = _now()
         conn.execute('INSERT INTO lease_groups(id,owner_id,request_key,intent_sha256,intent_json,model,'
-                     "phase,created_at,updated_at) VALUES (?,?,?,?,?,?,'pending',?,?)",
+                     "phase,created_at,updated_at,timing_version) VALUES (?,?,?,?,?,?,'pending',?,?,1)",
                      (group_id, owner_id, intent['request_key'], digest, canonical, model, at, at))
         for ordinal, member in enumerate(intent['members']):
             conn.execute('INSERT INTO lease_group_members(group_id,ordinal,resource_id) VALUES (?,?,?)',
@@ -289,11 +288,23 @@ def _member_live_at(conn, group, member, requested, now):
     resource = conn.execute('SELECT * FROM resources WHERE id=?',
                             (member['resource_id'],)).fetchone()
     try:
-        live_time = (datetime.fromisoformat(lease['granted_at']) <= now
-                     < datetime.fromisoformat(lease['expires_at']))
+        granted = datetime.fromisoformat(lease['granted_at'])
+        if group['timing_version']:
+            total = requested['max_total_s']
+            if lease['max_total_s'] != total:
+                return False
+            if requested['ttl_seconds'] is None and total is None:
+                live_time = granted <= now and lease['expires_at'] is None
+            else:
+                expiry = datetime.fromisoformat(lease['expires_at'])
+                live_time = (granted <= now < expiry
+                             and (total is None or (expiry - granted).total_seconds() <= total))
+        else:
+            live_time = granted <= now < datetime.fromisoformat(lease['expires_at'])
     except (TypeError, ValueError):
         live_time = False
-    return bool(lease['resource_id'] == member['resource_id']
+    return bool(lease['timing_version'] == group['timing_version']
+                and lease['resource_id'] == member['resource_id']
                 and lease['agent_id'] == group['owner_id']
                 and member['resource_id'] == requested['resource_id']
                 and lease['exclusive'] and lease['priority'] == 'normal'
@@ -347,9 +358,11 @@ def member_authority(db, group_id, lease_id, actor, *, default_ttl):
                              and not group['release_requested'] and all_live)
         # The local lease may outlive another required member. A host must not
         # cache this observation past the earliest member expiry.
-        authority_expires_at = (min(datetime.fromisoformat(_lease(conn, current)['expires_at'])
-                                    for current in members).isoformat()
-                                if authoritative else None)
+        authority_expires_at = None
+        if authoritative:
+            expiries = (_lease(conn, current)['expires_at'] for current in members)
+            first = min((datetime.fromisoformat(t) for t in expiries if t), default=None)
+            authority_expires_at = first.isoformat() if first else None
         return {'group_id': group_id, 'owner_id': group['owner_id'],
                 'generation': group['generation'], 'phase': group['phase'],
                 'release_requested': bool(group['release_requested']),

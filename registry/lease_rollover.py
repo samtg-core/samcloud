@@ -88,8 +88,11 @@ def rollover(lease_id, request, auth, *, require_manage, default_max_total, emit
             expiry = datetime.fromisoformat(previous['expires_at'])
             if expiry <= now:
                 raise HTTPException(404, 'The predecessor has expired; reconcile ownership')
-            maximum = previous['max_total_s'] or default_max_total
-            if request.ttl_seconds > maximum:
+            maximum = previous['max_total_s']
+            if not previous['timing_version'] and maximum is None:
+                maximum = default_max_total
+            bound = maximum if maximum is not None else previous['ttl_s']
+            if not bound or request.ttl_seconds > bound:
                 raise HTTPException(422, 'Rollover cannot increase the predecessor exposure bound')
             next_id = 'lease_' + secrets.token_hex(8)
             expires_at = max(expiry, now + timedelta(seconds=request.ttl_seconds)).isoformat()
@@ -97,11 +100,11 @@ def rollover(lease_id, request, auth, *, require_manage, default_max_total, emit
                          (now.isoformat(), lease_id))
             conn.execute('''INSERT INTO leases
                 (id,resource_id,service_id,agent_id,model,memory_mb,exclusive,priority,status,
-                 granted_at,expires_at,created_at,max_total_s)
-                VALUES (?,?,?,?,?,?,0,?,'active',?,?,?,?)''',
+                 granted_at,expires_at,created_at,max_total_s,ttl_s,timing_version)
+                VALUES (?,?,?,?,?,?,0,?,'active',?,?,?,?,?,?)''',
                 (next_id,previous['resource_id'],previous['service_id'],previous['agent_id'],
                  previous['model'],previous['memory_mb'],previous['priority'],now.isoformat(),expires_at,
-                 now.isoformat(),maximum))
+                 now.isoformat(),maximum,request.ttl_seconds,previous['timing_version']))
             conn.execute('INSERT INTO lease_rollovers VALUES(?,?,?,?,?,?)',
                          (lease_id,next_id,key_hash,request.ttl_seconds,auth.owner_id,now.isoformat()))
             conn.execute('INSERT INTO audit_log(actor,action,target,detail) VALUES(?,?,?,?)',
