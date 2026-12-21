@@ -148,7 +148,12 @@ class Conversation:
         else:
             if not isinstance(stored_id, str) or not stored_id:
                 raise ValueError("A stored conversation ID is required to resume")
-            result = gateway.request("session.resume", {"session_id": stored_id})
+            # This client consumes IDs and live events only. Ask Hermes to
+            # restore the active model history without also rendering the
+            # archived display transcript. Its active-history guard still applies.
+            result = gateway.request("session.resume", {
+                "session_id": stored_id, "omit_messages": True,
+            })
             # Hermes resolves compression continuations itself. Do not infer a
             # different conversation from latest-session lists or timestamps.
             stored = result.get("session_key") or result.get("stored_session_id")

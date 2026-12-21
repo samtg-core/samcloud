@@ -28,6 +28,13 @@ For that to hold, the launcher must not set `HERMES_MODEL`, which Hermes takes
 ahead of config. A session created before this release keeps its stored route
 until its row is marked (task 1796).
 
+The headless reader asks for `omit_messages: true` on `session.resume`.
+Hermes restores the active model context. The reader consumes session IDs and
+live events, so it does not need a copy of the archived display transcript.
+A compressed conversation can otherwise fail with RPC 4130 even when its
+active history fits. The active-history limit stays in force. If resume
+still fails, surface the error and preserve the mapping and pending notices.
+
 `binding.py` saves the plane UUID, explicit profile home and native stored ID
 under the profile's private `.samcloud-client/conversations/` directory. Writes
 are atomic and flushed before input submission. An advisory local lock excludes
