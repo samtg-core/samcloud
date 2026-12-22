@@ -2745,8 +2745,9 @@ def _pid_alive(pid) -> bool:
 # refuses unless the holder is plainly done. There is no clock and no sweep:
 # nothing here runs from dispatch, and each refusal names what is in flight.
 
-IDLE_CHILD_OK = ("samcloud-channel",)   # the channel MCP server every Claude holder runs
+IDLE_CHANNEL = HOME / ".local/bin/samcloud-channel"   # the channel server every Claude holder runs
 IDLE_SETTLE_SEC = 2.0   # one re-read: the output must not move between two looks
+IDLE_INBOX_LIMIT = int(_conf("RAIL_IDLE_INBOX_LIMIT", "200"))   # the plane's page cap
 
 
 def _idle_snapshot(key: str, entry: dict):
@@ -2776,8 +2777,16 @@ def _fifo_unread(path: Path):
         os.close(fd)
 
 
+# A harness broadcast that is not a turn: the command or skill list changed
+# under every idle holder at once (#1365: one at 10:43 made four finished
+# holders read as busy). Anything else after a `result` (init,
+# thinking_tokens, task_*) is the start of more work, and counts.
+IDLE_TRAILING_OK = {("system", "commands_changed")}
+
+
 def _last_event(path: Path):
-    """The last JSON object in a holder generation's stream-json output."""
+    """The last JSON object in a holder generation's stream-json output,
+    passing over trailing harness broadcasts (IDLE_TRAILING_OK)."""
     try:
         with open(path, "rb") as f:
             f.seek(max(0, os.fstat(f.fileno()).st_size - 65536))
@@ -2787,28 +2796,105 @@ def _last_event(path: Path):
     for line in reversed(tail.splitlines()):
         if line.strip():
             try:
-                return json.loads(line)
+                ev = json.loads(line)
             except ValueError:
                 return None
+            if not isinstance(ev, dict):
+                return None
+            if (ev.get("type"), ev.get("subtype")) in IDLE_TRAILING_OK:
+                continue
+            return ev
     return None
 
 
-def _descendants(pid: int) -> list:
-    """(pid, command) of every process below `pid`."""
-    r = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,command="],
-                       capture_output=True, text=True)
-    kids, cmds = {}, {}
+def _process_blockers(pid: int):
+    """What runs below the holder, other than its own channel server, as
+    `pid (program)` strings. None when the process table cannot be read
+    completely: an empty answer from a failed `ps` is not "no children"."""
+    r = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True)
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    kids, seen = {}, set()
     for line in r.stdout.splitlines():
-        parts = line.split(None, 2)
-        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-            kids.setdefault(int(parts[1]), []).append(int(parts[0]))
-            cmds[int(parts[0])] = parts[2] if len(parts) > 2 else ""
-    out, todo = [], list(kids.get(pid, []))
+        parts = line.split()
+        if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+            return None
+        seen.add(int(parts[0]))
+        kids.setdefault(int(parts[1]), []).append(int(parts[0]))
+    if pid not in seen:
+        return None
+    blockers, todo = [], [(c, pid) for c in kids.get(pid, [])]
     while todo:
-        c = todo.pop()
-        out.append((c, cmds.get(c, "")))
-        todo.extend(kids.get(c, []))
-    return out
+        c, parent = todo.pop()
+        a = subprocess.run(["ps", "-o", "stat=,args=", "-p", str(c)], capture_output=True, text=True)
+        if a.returncode != 0 or not a.stdout.strip():
+            if _pid_alive(c):
+                return None                  # alive and unreadable: unknown
+            continue                         # it exited between the two reads
+        stat, _, args = a.stdout.strip().partition(" ")
+        if stat.startswith("Z"):
+            continue                         # exited, not yet reaped: no work, no memory
+        argv = args.split()
+        if not argv:
+            return None
+        channel = (parent == pid and len(argv) == 2 and argv[1] == str(IDLE_CHANNEL)
+                   and os.path.basename(argv[0]).lower().startswith("python"))
+        if not channel:
+            blockers.append(f"{c} ({os.path.basename(argv[0])[:40]})")
+        todo.extend((g, c) for g in kids.get(c, []))
+    return blockers
+
+
+def _thread_pending(key: str):
+    """(rows, problem): unread rows on the thread's member objects that no
+    conversation has been given (`delivered_to` empty). The ordinary inbox,
+    per object, so rows held by a delivery pause count. A page at the cap,
+    an unreadable thread or a failed read is a problem, never zero."""
+    if key.startswith("thread-"):
+        info = _thread_info(key)
+        if not info:
+            return None, "the thread could not be read"
+        refs = [f"{k[:-1]}:{m.get('id')}" for k, v in (info.get("members") or {}).items()
+                if k in ("tickets", "tasks", "docs") for m in (v or []) if isinstance(m, dict)]
+    else:
+        plane, oid = _key_parts(key)
+        refs = [f"{plane}:{oid}"] if plane else []
+    if not refs:
+        return None, "no member object to check"
+    pending = 0
+    for ref in refs:
+        try:
+            rows = (_api("GET", f"/notifications?unread=true&thread={ref}"
+                                f"&limit={IDLE_INBOX_LIMIT}") or {}).get("notifications")
+        except Exception:
+            return None, f"inbox read failed for {ref}"
+        if not isinstance(rows, list):
+            return None, f"inbox read failed for {ref}"
+        if len(rows) >= IDLE_INBOX_LIMIT:
+            return None, f"{ref} has {len(rows)}+ unread rows; the inbox may continue past the page"
+        pending += sum(1 for r in rows if not r.get("delivered_to")
+                       and str(r.get("event_type")) not in PARKED_EVENTS)
+    return pending, None
+
+
+def _fresh_binding(key: str):
+    """The plane's binding row now, not the per-run cache `_threads_all` keeps."""
+    _THREADS_SELF.pop("rows", None)
+    return _plane_binding(key)
+
+
+def _binding_generation(key: str, entry: dict):
+    """The plane's binding row, if it is THIS holder's: open, this host, this
+    conversation, this pid. Else None. Checked again right before the signal."""
+    b = _fresh_binding(key)
+    if not b:
+        return None
+    conv = str(b.get("conversation_id") or b.get("conversation") or "")
+    if (b.get("state") == "open" and conv and str(entry.get("sid", "")).startswith(conv)
+            and b.get("pid") == entry.get("pid")
+            and (b.get("host") in (None, os.uname().nodename.split(".")[0]))):
+        return {k: b.get(k) for k in ("id", "opened_at", "pid")}
+    return None
 
 
 def _holder_command(pid) -> str:
@@ -2846,6 +2932,9 @@ def idle_exit_refusals(key: str, entry: dict, reg: dict, rows: list) -> list:
         why.append("no saved session to resume")
     tdir = STATE_DIR / "threads" / key
     out = tdir / entry.get("out", "out.jsonl")
+    if not (out.is_file() and (tdir / "in.jsonl").is_file() and (tdir / "in.fifo").exists()):
+        why.append("no output, delivery log or FIFO to read the holder's state from")
+        return why
     last = _last_event(out)
     if not last or last.get("type") != "result":
         why.append(f"turn in progress (last event: {(last or {}).get('type')})")
@@ -2864,14 +2953,21 @@ def idle_exit_refusals(key: str, entry: dict, reg: dict, rows: list) -> list:
         why.append("cannot read the FIFO's unread count")
     elif unread:
         why.append(f"{unread} byte(s) of input not yet read")
-    pending = [r for r in rows
-               if (thread_key(r) == key or _resolve_entry(thread_key(r), reg) is entry)]
-    if pending:
-        why.append(f"{len(pending)} undelivered row(s) on this thread")
-    busy = [f"{c} {cmd[:60]}" for c, cmd in _descendants(pid)
-            if not any(m in cmd for m in IDLE_CHILD_OK)]
-    if busy:
-        why.append("child process(es) running: " + "; ".join(busy[:3]))
+    pending, problem = _thread_pending(key)
+    if problem:
+        why.append(problem)
+    elif pending:
+        why.append(f"{pending} undelivered row(s) on this thread (held rows count)")
+    filed = [r for r in rows if thread_key(r) != key and _resolve_entry(thread_key(r), reg) is entry]
+    if filed:
+        why.append(f"{len(filed)} undelivered row(s) on objects this conversation filed")
+    blockers = _process_blockers(pid)
+    if blockers is None:
+        why.append("the process table could not be read completely")
+    elif blockers:
+        why.append("child process(es) running: " + "; ".join(blockers[:4]))
+    if not _binding_generation(key, entry):
+        why.append("the plane's binding is not this open holder (pid, conversation or host differ)")
     return why
 
 
@@ -2930,6 +3026,10 @@ def idle_exit_main(argv: list) -> int:
         log(f"{key}: idle exit refused ({'; '.join(why)})")
         return 3
     pid, sid = entry["pid"], entry["sid"]
+    gen = _binding_generation(key, entry)
+    if not gen:
+        print(f"{key}: refused: the plane's binding changed during the check")
+        return 3
     mib = _rss_mib(pid)
     # The signal a wrap-up names for a Claude holder (`kill -TERM $PPID`),
     # sent to the one process the checks above identified. Never escalated.
@@ -2945,16 +3045,28 @@ def idle_exit_main(argv: list) -> int:
         return 4
     now = int(time.time())
     entry["state"], entry["closed_at"], entry["close_why"] = "closed", now, "idle exit"
+
+    def same_generation(b):
+        return bool(b and b.get("id") == gen["id"] and b.get("opened_at") == gen["opened_at"]
+                    and str(sid).startswith(str(b.get("conversation_id") or b.get("conversation") or "-")))
+
     plane = None
     for _ in range(50):              # the launcher PATCHes `closed` as the process exits
-        plane = _plane_binding(key)
-        if plane and plane.get("state") == "closed":
+        plane = _fresh_binding(key)
+        if not same_generation(plane) or plane.get("state") == "closed":
             break
         time.sleep(0.2)
-    if not plane or plane.get("state") != "closed":
+    if not same_generation(plane):
+        save_registry(reg)
+        print(f"{key}: ended pid {pid}, but the plane's binding is no longer this generation; "
+              "left it and any claim alone")
+        log(f"{key}: idle exit: pid {pid} ended; plane binding changed generation — not touched")
+        return 5
+    if plane.get("state") != "closed":
         post_binding(key, entry, "closed")
-        plane = _plane_binding(key)
-    release_dead_claims(key)
+        plane = _fresh_binding(key)
+    if same_generation(plane) and plane.get("state") == "closed":
+        release_dead_claims(key)
     save_registry(reg)
     conv = str((plane or {}).get("conversation_id") or (plane or {}).get("conversation") or "")
     ok = bool(plane and plane.get("state") == "closed" and conv and sid.startswith(conv)

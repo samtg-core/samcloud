@@ -160,14 +160,16 @@ python3 ~/.local/bin/samcloud-rail.<env> idle-exit thread-2618      # end that o
 Run it as the seat's own account, with the seat's rail environment, on the host that runs the holder. It takes the dispatch lock for the whole check and exit, so no delivery lands in between. It refuses, and names the reason, unless all of these hold:
 
 - the seat runs Claude stream holders. A configured client (`RAIL_STREAM_CMD`, for example a native Hermes client) owns its own exit and is never ended here;
-- the binding is `open`, and its pid is alive and is the holder of this conversation's id;
+- the binding is `open` here and on the plane, for this host, this conversation and this pid;
 - the conversation's session file exists, so it can be resumed;
-- the holder's last output line is a `result`, written after the last delivery, and the FIFO has no unread input;
-- no undelivered row (past the quiet mark) is waiting on the thread. A delivery pause leaves its held rows undelivered, so a paused thread is refused;
-- the holder has no child process other than its channel server;
+- the holder's output file, delivery log and FIFO all exist. Missing evidence is a refusal, never a pass;
+- the holder's last output event is a `result`, written after the last delivery. A trailing `system`/`commands_changed` broadcast is passed over. Any other event after the result, such as `init`, `thinking_tokens` or a task update, counts as more work;
+- the FIFO has no unread input;
+- no unread row on any of the thread's member objects is undelivered (`delivered_to` empty). This reads the ordinary per-object inbox, so rows held by a delivery pause count. A page at the cap (`RAIL_IDLE_INBOX_LIMIT`, 200) or a failed read is a refusal;
+- the process table reads completely, and the holder has no child except its channel server: a direct child running exactly `python ~/.local/bin/samcloud-channel`. A process that only mentions the channel is background work. Refusals name a child by pid and program, not by its command line;
 - nothing has moved after one more look two seconds later.
 
-It then sends the holder `TERM`, the same signal a wrap-up names (`kill -TERM $PPID`). It waits up to 30 seconds for the exit, without escalating, and then confirms that the plane binding is `closed` with the same conversation and that the session file is still there. Exit codes: `0` closed and confirmed, `2` usage, `3` refused, `4` the holder did not exit, `5` it exited but the plane binding was not confirmed.
+Just before the signal, it reads the plane's binding again and refuses if it changed: the dispatch lock keeps this seat's deliveries out, but not the plane's changes. It then sends the holder `TERM`, the same signal a wrap-up names (`kill -TERM $PPID`). It waits up to 30 seconds for the exit, without escalating. It closes the binding and releases the thread claim only if the plane's row is still the same binding generation (id and `opened_at`). It then confirms the binding is `closed` with the same conversation and that the session file is still there. Exit codes: `0` closed and confirmed, `2` usage, `3` refused, `4` the holder did not exit, `5` it exited but the plane binding was not confirmed.
 
 It does not resolve, close or reassign anything, and the thread stays open. The memory comes back only until the next message arrives on that thread.
 

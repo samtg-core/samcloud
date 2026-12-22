@@ -119,6 +119,10 @@ if not stream:
     with open(os.path.join(T, "oneshots.log"), "a") as f:
         f.write(json.dumps({"sid": sid, "chars": len(text), "head": text[:60]}) + "\n")
     print(json.dumps(result("ok"))); sys.exit(0 if mode() != "die" else 1)
+import subprocess as _sp
+_chan = os.path.join(os.path.expanduser("~"), ".local", "bin", "samcloud-channel")
+if os.path.exists(_chan):                        # the channel server Claude starts beside a holder
+    _sp.Popen([sys.executable, _chan], stdin=_sp.DEVNULL, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
 sys.stdout.write(json.dumps({"type": "system", "subtype": "init"}) + "\n"); sys.stdout.flush()
 for line in sys.stdin:
     if not line.strip():
@@ -130,6 +134,9 @@ for line in sys.stdin:
     m = mode()
     if m == "die":
         sys.exit(1)
+    if m == "child":                             # background work that only LOOKS like the channel
+        _sp.Popen([sys.executable, os.path.join(T, "work.py"), "--log", "samcloud-channel"],
+                  stdin=_sp.DEVNULL, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
     if m == "hold":                              # a turn still running: no result line yet
         sys.stdout.write(json.dumps({"type": "assistant", "message": {"content": "..."}}) + "\n"); sys.stdout.flush()
         continue
@@ -137,8 +144,23 @@ for line in sys.stdin:
         sys.stdout.write(json.dumps(result("ok")) + "\n"); sys.stdout.flush()
         sys.exit(0)                              # a good holder wraps up and leaves
     sys.stdout.write(json.dumps({"type": "assistant", "message": {"content": "..."}}) + "\n")
-    sys.stdout.write(json.dumps(result(m)) + "\n"); sys.stdout.flush()
+    sys.stdout.write(json.dumps(result(m)) + "\n")
+    if m == "broadcast":                         # the harness's command list changed after the turn
+        sys.stdout.write(json.dumps({"type": "system", "subtype": "commands_changed"}) + "\n")
+    if m == "start":                             # the next turn has begun
+        sys.stdout.write(json.dumps({"type": "system", "subtype": "init"}) + "\n")
+    sys.stdout.flush()
 '''
+
+CHANNEL = r'''#!/usr/bin/env python3
+# stub channel server: lives while its holder does
+import os, time
+p = os.getppid()
+while os.getppid() == p:
+    time.sleep(0.2)
+'''
+
+WORK = "import time\ntime.sleep(60)\n"
 
 passed = failed = 0
 
@@ -205,9 +227,16 @@ class StubRegistry:
                 if p == "/api/v1/users/me/briefing":
                     return self._send(200, {"identity": outer.identity})
                 if p == "/api/v1/notifications":
-                    rows = [r for r in outer.rows if r["id"] not in outer.acked]
+                    rows = [dict(r, delivered_to=outer.delivered.get(r["id"]))
+                            for r in outer.rows if r["id"] not in outer.acked]
                     if q.get("undelivered") == ["true"]:
                         rows = [r for r in rows if r["id"] not in outer.delivered]   # delivered is final
+                    if q.get("thread"):                  # ?thread=ticket:N, the ordinary per-object inbox
+                        kind, _, oid = q["thread"][0].partition(":")
+                        rows = [r for r in rows if r.get(f"{kind}_id") == int(oid)]
+                    rows.sort(key=lambda r: -r["id"])
+                    if q.get("limit"):
+                        rows = rows[: int(q["limit"][0])]
                     return self._send(200, {"notifications": rows})
                 if p == "/api/v1/wake/surfaces":
                     return self._send(200, {"scope": "self", "surfaces": [dict(x) for x in outer.surfaces]})
@@ -431,6 +460,10 @@ class Rig:
         stub = self.home / ".local/bin/claude"
         stub.write_text(STUB)
         stub.chmod(0o755)
+        chan = self.home / ".local/bin/samcloud-channel"
+        chan.write_text(CHANNEL)
+        chan.chmod(0o755)
+        (self.t / "work.py").write_text(WORK)
         self.state = self.t / "state"
         self.inbox = self.t / "inbox.json"
         self.log = self.t / "wake.log"
@@ -521,10 +554,12 @@ class Rig:
         new = self.log.read_bytes()[mark:].decode("utf-8", "replace") if self.log.exists() else ""
         return r.returncode, new
 
-    def idle_exit(self, *args, **extra):
-        """The owner's explicit idle exit (#1365), against what the plane would serve."""
+    def idle_exit(self, *args, hide=(), **extra):
+        """The owner's explicit idle exit (#1365), against what the plane would serve.
+        `hide`: rows the rail's delivery view does not show (a delivery pause),
+        which the ordinary inbox still does."""
         visible = [r for r in self.reg.rows if r["id"] not in self.reg.acked
-                   and r["id"] not in self.reg.delivered]
+                   and r["id"] not in self.reg.delivered and r["id"] not in hide]
         self.inbox.write_text(json.dumps({"notifications": visible}))
         r = subprocess.run([sys.executable, str(RAIL), "idle-exit", *args], env=self.env(**extra),
                            stdin=subprocess.DEVNULL, capture_output=True, timeout=90)
@@ -2046,8 +2081,9 @@ sys.exit(_rc)
         pid0, sid0 = b0.get("pid"), b0.get("sid")
         check("a live holder on an open thread", rig.verb(out, KI) == "wake" and pid0 and rig.alive(pid0),
               out[-200:])
+        time.sleep(0.5)                                     # its channel server is up
         rc, out = rig.idle_exit("--check")
-        check("--check lists it as eligible and touches nothing",
+        check("--check: eligible beside its real channel server, and touches nothing",
               rc == 0 and any(l.startswith(KI) and l.endswith("eligible") for l in out.splitlines())
               and rig.alive(pid0), out[-300:])
         rc, out = rig.idle_exit("not a key")
@@ -2059,19 +2095,72 @@ sys.exit(_rc)
         rc, out = rig.idle_exit(KI)
         check("mid-turn (no result after the delivery): refused, holder untouched",
               rc == 3 and "turn in progress" in out and rig.alive(pid0), out[-300:])
-        rig.mode("ok")
-        rig.row(960, "ticket.commented", "done now", actor="alice")
+        rig.mode("start")
+        rig.row(960, "ticket.commented", "and the next turn starts", actor="alice")
         rig.dispatch()
+        rc, out = rig.idle_exit(KI)
+        check("a system init after the result is a new turn: refused",
+              rc == 3 and "turn in progress (last event: system)" in out, out[-300:])
+        rig.mode("broadcast")
+        rig.row(960, "ticket.commented", "done, then the command list changes", actor="alice")
+        rig.dispatch()
+        rc, out = rig.idle_exit("--check")
+        check("a trailing commands_changed broadcast does not read as a turn",
+              any(l.startswith(KI) and l.endswith("eligible") for l in out.splitlines()), out[-300:])
+        rig.mode("ok")
+
         waiting = rig.row(960, "ticket.commented", "not delivered yet", actor="alice")
         rc, out = rig.idle_exit(KI)
         check("an undelivered row on the thread: refused",
               rc == 3 and "undelivered row" in out and rig.alive(pid0), out[-300:])
+        rc, out = rig.idle_exit(KI, hide=[waiting["id"]])
+        check("a row the delivery view hides (a pause) still refuses: the ordinary inbox counts it",
+              rc == 3 and "undelivered row" in out and rig.alive(pid0), out[-300:])
         rc, out = rig.dispatch()
         check("that row is delivered to the same process", rig.verb(out, KI) == "continue"
               and rig.binding(KI).get("pid") == pid0, out[-200:])
+        rc, out = rig.idle_exit(KI, RAIL_IDLE_INBOX_LIMIT="2")
+        check("an inbox page at the cap is not proof of none: refused",
+              rc == 3 and "may continue past the page" in out and rig.alive(pid0), out[-300:])
         rc, out = rig.idle_exit(KI, RAIL_STREAM_CMD="/bin/false")
         check("a seat with a configured client: refused (it owns its exit)",
               rc == 3 and "configured client" in out and rig.alive(pid0), out[-300:])
+
+        fake = rig.t / "fakebin"
+        fake.mkdir(exist_ok=True)
+        (fake / "ps").write_text('#!/bin/sh\ncase " $* " in *" -A "*) exit 1;; esac\nexec /bin/ps "$@"\n')
+        (fake / "ps").chmod(0o755)
+        rc, out = rig.idle_exit(KI, PATH=f"{fake}:{os.environ['PATH']}")
+        check("a process table that cannot be read is not 'no children': refused",
+              rc == 3 and "process table could not be read" in out and rig.alive(pid0), out[-300:])
+
+        rig.mode("child")
+        rig.row(960, "ticket.commented", "start something in the background", actor="alice")
+        rig.dispatch()
+        rig.mode("ok")
+        rc, out = rig.idle_exit(KI)
+        check("a child that merely names samcloud-channel is background work: refused",
+              rc == 3 and "child process(es) running" in out and "--log" not in out and rig.alive(pid0),
+              out[-300:])
+        for line in subprocess.run(["ps", "-A", "-o", "pid=,args="], capture_output=True,
+                                   text=True).stdout.splitlines():
+            if str(rig.t / "work.py") in line:
+                os.kill(int(line.split()[0]), signal.SIGKILL)
+        time.sleep(0.3)
+
+        log_ = rig.state / "threads" / KI / "in.jsonl"
+        log_.rename(log_.with_suffix(".bak"))
+        rc, out = rig.idle_exit(KI)
+        check("no delivery log to read: refused", rc == 3 and "delivery log" in out and rig.alive(pid0),
+              out[-300:])
+        log_.with_suffix(".bak").rename(log_)
+
+        th = rig.reg.threads[("ticket", 960)]
+        th["pid"] = 999999                               # the plane says another process holds it
+        rc, out = rig.idle_exit(KI)
+        check("the plane's binding names another process: refused",
+              rc == 3 and "binding is not this open holder" in out and rig.alive(pid0), out[-300:])
+        th["pid"] = pid0
 
         n_spawn = rig.spawn_count()
         rc, out = rig.idle_exit(KI)
