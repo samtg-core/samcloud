@@ -8,6 +8,7 @@ import errno
 import hashlib
 import json
 import os
+import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch, MagicMock
@@ -6800,6 +6801,105 @@ class TestTheSuiteDoesNotRunFirstBootSetup:
         assert conftest.first_boot_path_state() == conftest.REAL_PATHS_BEFORE_TESTS, (
             "a test run changed /var/lib/samcloud/gateway or the gateway token "
             "in $HOME — lifespan reached a real first-boot path")
+
+
+class TestForwardReconcile:
+    """#605: the reconcile pass ran ssh on the event loop, so every request
+    waited until it finished — about 10 s of each 128 on a plane with 29 forwards."""
+
+    # sshd listening on 18001 (0x4651) and 18002 (0x4652); 18003 (0x4653) is only
+    # the remote end of an established connection, which must not count.
+    PROC_NET_TCP = (
+        "  sl  local_address rem_address   st tx_queue rx_queue\n"
+        "   0: 00000000:4651 00000000:0000 0A 00000000:00000000\n"
+        "   1: 00000000:4652 00000000:0000 0A 00000000:00000000\n"
+        "   2: 0100007F:4653 0100007F:4651 01 00000000:00000000\n")
+
+    def _seed(self, ports):
+        import db
+        db.execute("INSERT INTO devices (id, name, tunnel_port, outbound_ssh_user) "
+                   "VALUES ('fwd-dev', 'fwd-dev', 10001, 'alice')")
+        for p in ports:
+            db.execute("INSERT INTO services (id, name, device_id, port, slice_port) "
+                       "VALUES (?, ?, 'fwd-dev', ?, ?)", (f"fwd-dev/s{p}", f"s{p}", p, p))
+
+    def _desired(self, ports):
+        return [{"service_id": f"fwd-dev/s{p}", "service_port": 8080, "slice_port": p,
+                 "tunnel_port": 10001, "device_ssh_user": "alice"} for p in ports]
+
+    def _outer(self, monkeypatch, returncode=0):
+        import forward
+        calls = []
+
+        def fake(cmd, timeout=15):
+            calls.append(cmd)
+            return subprocess.CompletedProcess([], returncode, self.PROC_NET_TCP, "")
+        monkeypatch.setattr(forward, "_outer_ssh", fake)
+        return calls
+
+    def test_the_pass_runs_off_the_event_loop(self, tmp_db, monkeypatch):
+        import asyncio
+        import threading
+        import forward
+        import main
+        self._seed([18001])
+        monkeypatch.setattr(main.socket, "gethostbyname", lambda h: "127.0.0.1")
+        real_run = subprocess.run      # the lifespan also runs ssh-keygen
+
+        def fake_run(cmd, *a, **k):
+            if cmd[0] == "ssh":
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return real_run(cmd, *a, **k)
+        monkeypatch.setattr(main.subprocess, "run", fake_run)
+        ran, on_loop = threading.Event(), []
+
+        def fake_reconcile(desired):
+            try:
+                asyncio.get_running_loop()
+                on_loop.append(True)
+            except RuntimeError:
+                on_loop.append(False)
+            ran.set()
+            return {"started": [], "skipped": [], "failed": []}
+        monkeypatch.setattr(forward, "reconcile_all", fake_reconcile)
+        with TestClient(_get_app()):
+            assert ran.wait(10), "the reconcile pass never ran"
+        assert on_loop[0] is False, "the reconcile pass ran on the event loop"
+
+    def test_a_steady_pass_is_one_ssh_however_many_services(self, tmp_db, monkeypatch):
+        import forward
+        calls = self._outer(monkeypatch)
+        out = forward.reconcile_all(self._desired([18001, 18002]))
+        assert out["skipped"] == ["fwd-dev/s18001", "fwd-dev/s18002"]
+        assert len(calls) == 1, calls
+
+    def test_only_the_missing_forward_is_started(self, tmp_db, monkeypatch):
+        import forward
+        self._seed([18001, 18003])
+        self._outer(monkeypatch)
+        started = []
+        monkeypatch.setattr(forward, "start_forward",
+                            lambda **k: (started.append(k["slice_port"]), (True, "ok"))[1])
+        out = forward.reconcile_all(self._desired([18001, 18003]))
+        assert started == [18003]
+        assert [x["service_id"] for x in out["started"]] == ["fwd-dev/s18003"]
+
+    def test_a_service_deleted_during_the_pass_is_not_started(self, tmp_db, monkeypatch):
+        import forward
+        self._outer(monkeypatch)
+        monkeypatch.setattr(forward, "start_forward",
+                            lambda **k: pytest.fail("started a deleted service's forward"))
+        out = forward.reconcile_all(self._desired([18003]))      # no such row
+        assert out == {"started": [], "skipped": [], "failed": []}
+
+    def test_an_unreadable_sshd_restarts_nothing(self, tmp_db, monkeypatch):
+        import forward
+        self._seed([18001])
+        self._outer(monkeypatch, returncode=255)
+        monkeypatch.setattr(forward, "start_forward",
+                            lambda **k: pytest.fail("restarted a forward it could not see"))
+        with pytest.raises(RuntimeError):
+            forward.reconcile_all(self._desired([18001]))
 
 
 class TestGatewayHostKey:
