@@ -2990,8 +2990,11 @@ def idle_exit_main(argv: list) -> int:
               file=sys.stderr)
         return 2
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    lockf = open(STATE_DIR / "dispatch.lock", "w")
-    fcntl.flock(lockf, fcntl.LOCK_EX)
+    if not check_only:
+        # Held through the checks and the exit. `--check` acts on nothing and
+        # reads every member's inbox, so it leaves dispatch running meanwhile.
+        lockf = open(STATE_DIR / "dispatch.lock", "w")
+        fcntl.flock(lockf, fcntl.LOCK_EX)
     reg = load_registry()
     # The rows a dispatch pass would still consider: undelivered, past the
     # quiet mark (a row already judged inbox-only never blocks an exit).

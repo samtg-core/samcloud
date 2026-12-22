@@ -157,7 +157,7 @@ python3 ~/.local/bin/samcloud-rail.<env> idle-exit --check          # every stre
 python3 ~/.local/bin/samcloud-rail.<env> idle-exit thread-2618      # end that one holder, if it is finished
 ```
 
-Run it as the seat's own account, with the seat's rail environment, on the host that runs the holder. It takes the dispatch lock for the whole check and exit, so no delivery lands in between. It refuses, and names the reason, unless all of these hold:
+Run it as the seat's own account, with the seat's rail environment, on the host that runs the holder. `idle-exit <key>` takes the dispatch lock for the whole check and exit, so no delivery lands in between. `--check` takes no lock and changes nothing. It reads every member object's inbox, so on a seat with large threads it takes a while. It refuses, and names the reason, unless all of these hold:
 
 - the seat runs Claude stream holders. A configured client (`RAIL_STREAM_CMD`, for example a native Hermes client) owns its own exit and is never ended here;
 - the binding is `open` here and on the plane, for this host, this conversation and this pid;
