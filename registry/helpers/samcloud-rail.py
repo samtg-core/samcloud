@@ -73,7 +73,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-RAIL_VERSION = "3.19.0"   # A schedule firing is a turn that holds nothing (ticket 950).
+RAIL_VERSION = "3.19.2"   # One refused close cannot stop a pass; an unread thread births nothing (tasks 2301, 2303).
 
 # ── config ───────────────────────────────────────────────────────────────────
 
@@ -304,11 +304,14 @@ def _row_ref(r: dict) -> str:
 
 
 _THREAD_INFO: dict = {}   # per-run cache of GET /threads/{id}
+_THREAD_UNREAD: set = set()   # keys whose read failed this run: nothing is known about them
 
 
 def _thread_info(key: str) -> dict:
     """The universal thread behind a `thread-<id>` key: root, state, title,
-    open_members. One GET per run; an unreadable thread reads as empty."""
+    open_members. One GET per run; an unreadable thread reads as empty. A 403
+    or 404 is the plane's answer; any other failure is no answer, and the key
+    is remembered in `_THREAD_UNREAD` so nothing is born on it this pass."""
     if key not in _THREAD_INFO:
         info = {}
         if key.startswith("thread-") and key[7:].isdigit():
@@ -316,6 +319,8 @@ def _thread_info(key: str) -> dict:
                 info = _api("GET", f"/threads/{key[7:]}") or {}
             except Exception as e:
                 log(f"{key}: thread read failed ({e})")
+                if getattr(e, "code", None) not in (403, 404):
+                    _THREAD_UNREAD.add(key)
         _THREAD_INFO[key] = info
     return _THREAD_INFO[key]
 
@@ -1181,8 +1186,8 @@ def _held_by_surface(key: str):
     (the twin: doc 221, #679 09:24 UTC). When the surface disconnects the
     thread is simply unheld and the next message births a holder as usual."""
     plane, oid = _key_parts(key)
-    if plane is None:
-        return None
+    if plane is None and not key.startswith("thread-"):
+        return None                        # a thread key matches by id, root read or not
     live = {s.get("conversation_id") for s in _surfaces_self()
             if not s.get("ended") and s.get("conversation_id")}
     if not live:
@@ -1636,7 +1641,15 @@ def post_binding(key: str, entry: dict, state: str, holder: str = None, **facts)
             resp = _api("POST", "/wake/threads", body, timeout=10) or {}
         except urllib.error.HTTPError as e:
             if e.code == 409:
-                raise ThreadHeld(e.read().decode("utf-8", "replace")[:300])
+                detail = e.read().decode("utf-8", "replace")[:300]
+                if state == "open":
+                    raise ThreadHeld(detail)
+                # Ending cannot make a twin. Another conversation of mine holds
+                # the object, so this one has no binding there to end. Raised,
+                # it escaped sweep() before the registry was saved, and every
+                # later pass died on the same entry (92 in a row, 2026-12-22).
+                log(f"{key}: binding {state} refused (409), ended here only: {detail[:160]}")
+                return None
             log(f"{key}: binding {state} failed (non-fatal): {e}")
             resp = {}
         except Exception as e:
@@ -1815,6 +1828,14 @@ def deliverable(key: str, rows: list, reg: dict, me: str) -> bool:
         if rows:
             log(f"{key}: held by a registered interactive surface ({surface[:8]}) — its feed delivers; no holder here")
         _SURFACE_HELD.add(key)             # the surface may go; these rows are judged again then
+        return False
+    if key.startswith("thread-"):
+        _thread_info(key)
+    if key in _THREAD_UNREAD and not (entry and holder_alive(entry)):
+        # Without the root no binding is posted, so the plane cannot refuse a
+        # twin: one was born this way on 2026-12-17. The rows stay undelivered
+        # and unmarked, and the next pass judges them again.
+        log(f"{key}: not born: the thread could not be read this pass; its rows wait")
         return False
     # An entry in `closing` whose process is gone is a closed thread NOW
     # (3.11.0, doc 246 D4): until this a peer's closing note landing between a
@@ -2630,7 +2651,11 @@ def sweep_bindings(reg: dict) -> list:
     return notes
 
 
-_LIMIT_RESET_RE = re.compile(r"resets\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(([^)]+)\)", re.I)
+# "resets 8am (tz)", and the weekly limit's "resets Dec 21 at 8am (tz)".
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+_LIMIT_RESET_RE = re.compile(
+    r"resets\s+(?:(?P<mon>" + "|".join(_MONTHS) + r")[a-z]*\s+(?P<day>\d{1,2}),?\s+(?:at\s+)?)?"
+    r"(?P<h>\d{1,2})(?::(?P<m>\d{2}))?\s*(?P<ap>am|pm)\s*\((?P<tz>[^)]+)\)", re.I)
 
 
 def _last_result(entry: dict):
@@ -2672,12 +2697,19 @@ def _limit_reset_at(res: dict, when: float):
     from datetime import datetime, timedelta
     try:
         from zoneinfo import ZoneInfo
-        tz = ZoneInfo(m.group(4).strip())
+        tz = ZoneInfo(m["tz"].strip())
     except Exception:
         return None
-    hour = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "pm" else 0)
-    minute = int(m.group(2) or 0)
+    hour = int(m["h"]) % 12 + (12 if m["ap"].lower() == "pm" else 0)
+    minute = int(m["m"] or 0)
     at = datetime.fromtimestamp(when, tz)
+    if m["mon"]:
+        month, day = _MONTHS.index(m["mon"].lower()) + 1, int(m["day"])
+        year = at.year + (1 if month < at.month else 0)    # written in December, resets in January
+        try:
+            return at.replace(year=year, month=month, day=day, hour=hour, minute=minute, second=0, microsecond=0)
+        except ValueError:
+            return None
     reset = at.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if reset <= at:
         reset += timedelta(days=1)
@@ -2815,7 +2847,7 @@ def main() -> None:
     for k in sorted(groups):
         if not deliverable(k, groups[k], reg, me):
             quiet.append(f"{k}({len(groups[k])})")
-            if k not in _SURFACE_HELD:         # judged once (3.11.0); a surface's rows wait for the surface
+            if k not in _SURFACE_HELD and k not in _THREAD_UNREAD:         # judged once (3.11.0); a surface's rows wait for the surface
                 quiet_marks[k] = max(quiet_marks.get(k, 0), max(int(r.get("id") or 0) for r in groups[k]))
             groups.pop(k)
         else:
