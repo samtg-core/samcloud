@@ -130,6 +130,9 @@ for line in sys.stdin:
     m = mode()
     if m == "die":
         sys.exit(1)
+    if m == "hold":                              # a turn still running: no result line yet
+        sys.stdout.write(json.dumps({"type": "assistant", "message": {"content": "..."}}) + "\n"); sys.stdout.flush()
+        continue
     if ("THREAD CLOSE" in str(text) or "kill -TERM $PPID" in str(text)) and m != "ignore-close":
         sys.stdout.write(json.dumps(result("ok")) + "\n"); sys.stdout.flush()
         sys.exit(0)                              # a good holder wraps up and leaves
@@ -517,6 +520,15 @@ class Rig:
         # characters (— …), so a str slice drifts and chops the new text
         new = self.log.read_bytes()[mark:].decode("utf-8", "replace") if self.log.exists() else ""
         return r.returncode, new
+
+    def idle_exit(self, *args, **extra):
+        """The owner's explicit idle exit (#1365), against what the plane would serve."""
+        visible = [r for r in self.reg.rows if r["id"] not in self.reg.acked
+                   and r["id"] not in self.reg.delivered]
+        self.inbox.write_text(json.dumps({"notifications": visible}))
+        r = subprocess.run([sys.executable, str(RAIL), "idle-exit", *args], env=self.env(**extra),
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=90)
+        return r.returncode, r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace")
 
     def verb(self, logtext, key):
         """The dispatch verb for `key` in this pass — the LAST verb line, since
@@ -2022,6 +2034,69 @@ sys.exit(_rc)
               all(v["status"] == "released" for v in rig.reg.leases.values()),
               json.dumps(rig.reg.leases)[:300])
         (rig.t / "runtime-exit").write_text("0")
+
+        print("  [idle] the owner ends one finished holder; the next message resumes it (#1365)")
+        rig.mode("ok")
+        rig.reg.tickets[960] = {"status": "open", "assignee": "tester"}
+        rig.reg.declare_thread(496, "ticket:960", title="finished, still open")
+        KI = "thread-496"
+        rig.row(960, "ticket.created", "start", actor="alice", assignee="tester")
+        rc, out = rig.dispatch()
+        b0 = rig.binding(KI)
+        pid0, sid0 = b0.get("pid"), b0.get("sid")
+        check("a live holder on an open thread", rig.verb(out, KI) == "wake" and pid0 and rig.alive(pid0),
+              out[-200:])
+        rc, out = rig.idle_exit("--check")
+        check("--check lists it as eligible and touches nothing",
+              rc == 0 and any(l.startswith(KI) and l.endswith("eligible") for l in out.splitlines())
+              and rig.alive(pid0), out[-300:])
+        rc, out = rig.idle_exit("not a key")
+        check("a malformed key is a usage error", rc == 2 and rig.alive(pid0), out[-200:])
+
+        rig.mode("hold")
+        rig.row(960, "ticket.commented", "still working", actor="alice")
+        rig.dispatch()
+        rc, out = rig.idle_exit(KI)
+        check("mid-turn (no result after the delivery): refused, holder untouched",
+              rc == 3 and "turn in progress" in out and rig.alive(pid0), out[-300:])
+        rig.mode("ok")
+        rig.row(960, "ticket.commented", "done now", actor="alice")
+        rig.dispatch()
+        waiting = rig.row(960, "ticket.commented", "not delivered yet", actor="alice")
+        rc, out = rig.idle_exit(KI)
+        check("an undelivered row on the thread: refused",
+              rc == 3 and "undelivered row" in out and rig.alive(pid0), out[-300:])
+        rc, out = rig.dispatch()
+        check("that row is delivered to the same process", rig.verb(out, KI) == "continue"
+              and rig.binding(KI).get("pid") == pid0, out[-200:])
+        rc, out = rig.idle_exit(KI, RAIL_STREAM_CMD="/bin/false")
+        check("a seat with a configured client: refused (it owns its exit)",
+              rc == 3 and "configured client" in out and rig.alive(pid0), out[-300:])
+
+        n_spawn = rig.spawn_count()
+        rc, out = rig.idle_exit(KI)
+        check("finished and nothing waiting: ended and verified", rc == 0 and "closed" in out
+              and rig.gone(pid0), out[-300:])
+        th = rig.reg.threads.get(("ticket", 960), {})
+        check("the plane binding is closed, same conversation", th.get("state") == "closed"
+              and th.get("conversation_id") == sid0, str(th))
+        check("the seat entry is closed, conversation kept", rig.binding(KI).get("state") == "closed"
+              and rig.binding(KI).get("sid") == sid0, str(rig.binding(KI)))
+        check("the session file is still there",
+              (rig.home / ".claude/projects/stub" / f"{sid0}.jsonl").exists())
+        check("no successor was started by the exit", rig.spawn_count() == n_spawn)
+        rc, out = rig.idle_exit(KI)
+        check("a second idle exit on the closed binding: refused", rc == 3 and "binding is closed" in out,
+              out[-200:])
+
+        rig.row(960, "ticket.commented", "back again", actor="alice")
+        rc, out = rig.dispatch()
+        check("the next message resumes the SAME conversation",
+              rig.verb(out, KI) == "resume" and rig.last_spawn().get("flag") == "--resume"
+              and rig.last_spawn().get("sid") == sid0 and rig.binding(KI).get("state") == "open", out[-300:])
+        pid1 = rig.binding(KI).get("pid")
+        check("in a new live process, bound open on the plane", pid1 and pid1 != pid0 and rig.alive(pid1)
+              and rig.reg.threads.get(("ticket", 960), {}).get("state") == "open", str(rig.binding(KI)))
 
     finally:
         rig.cleanup()

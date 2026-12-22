@@ -58,15 +58,18 @@ names — which is how a reply on a ticket a held instance FILED routes back
 into that instance (`_resolve_entry`).
 """
 
+import array
 import fcntl
 import hashlib
 import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import urllib.error
 import urllib.request
@@ -2730,6 +2733,239 @@ def _pid_alive(pid) -> bool:
         return False
 
 
+# ── idle exit: the owner ends one finished holder (#1365) ────────────────────
+#
+# A resident holder stays while its thread has open work, so a host under
+# memory pressure cannot get a finished Claude holder's memory back without
+# closing real work (#1365, 22 Dec: 26 residents on one host, every thread
+# open). Exit and reopen already exist: the launcher closes the binding when
+# its process ends, and the next eligible delivery to an open object resumes
+# the SAME conversation (`closed`, work open → `resume`, Thread Lifecycle).
+# What was missing is a trigger the owner runs by hand, for one thread, that
+# refuses unless the holder is plainly done. There is no clock and no sweep:
+# nothing here runs from dispatch, and each refusal names what is in flight.
+
+IDLE_CHILD_OK = ("samcloud-channel",)   # the channel MCP server every Claude holder runs
+IDLE_SETTLE_SEC = 2.0   # one re-read: the output must not move between two looks
+
+
+def _idle_snapshot(key: str, entry: dict):
+    tdir = STATE_DIR / "threads" / key
+    out = tdir / entry.get("out", "out.jsonl")
+    try:
+        size = out.stat().st_size
+    except OSError:
+        size = -1
+    return size, _fifo_unread(tdir / "in.fifo")
+
+
+def _fifo_unread(path: Path):
+    """Bytes written to a holder's FIFO that it has not read yet, or None.
+    FIONREAD reads the count without consuming anything."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        n = array.array("i", [0])
+        fcntl.ioctl(fd, termios.FIONREAD, n, True)
+        return int(n[0])
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _last_event(path: Path):
+    """The last JSON object in a holder generation's stream-json output."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 65536))
+            tail = f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    for line in reversed(tail.splitlines()):
+        if line.strip():
+            try:
+                return json.loads(line)
+            except ValueError:
+                return None
+    return None
+
+
+def _descendants(pid: int) -> list:
+    """(pid, command) of every process below `pid`."""
+    r = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,command="],
+                       capture_output=True, text=True)
+    kids, cmds = {}, {}
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            kids.setdefault(int(parts[1]), []).append(int(parts[0]))
+            cmds[int(parts[0])] = parts[2] if len(parts) > 2 else ""
+    out, todo = [], list(kids.get(pid, []))
+    while todo:
+        c = todo.pop()
+        out.append((c, cmds.get(c, "")))
+        todo.extend(kids.get(c, []))
+    return out
+
+
+def _holder_command(pid) -> str:
+    r = subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
+                       capture_output=True, text=True)
+    return r.stdout.strip()
+
+
+def idle_exit_refusals(key: str, entry: dict, reg: dict, rows: list) -> list:
+    """Why this holder must not be ended now. Empty means: a Claude stream
+    holder of this conversation whose last turn has completed, with no input
+    unread, nothing undelivered on its thread, no other child process, and a
+    saved session to resume."""
+    why = []
+    if STREAM_CMD or RUNTIME != "claude":
+        why.append("this seat runs a configured client, which owns its own exit")
+        return why
+    if entry.get("holder", "stream") != "stream":
+        why.append(f"holder is {entry.get('holder')}, not stream")
+        return why
+    if entry.get("state", "open") != "open":
+        why.append(f"binding is {entry.get('state')}")
+        return why
+    sid, pid = entry.get("sid"), entry.get("pid")
+    if not (sid and pid and _pid_alive(pid)):
+        why.append("no live holder process")
+        return why
+    if not re.search(r"--(?:resume|session-id) " + re.escape(sid) + r"(?:\s|$)",
+                     _holder_command(pid)):
+        why.append(f"pid {pid} is not this conversation's holder")
+        return why
+    if not stream_alive(entry):
+        why.append("the holder is not a live Claude stream holder")
+    if not session_file_exists(sid):
+        why.append("no saved session to resume")
+    tdir = STATE_DIR / "threads" / key
+    out = tdir / entry.get("out", "out.jsonl")
+    last = _last_event(out)
+    if not last or last.get("type") != "result":
+        why.append(f"turn in progress (last event: {(last or {}).get('type')})")
+    try:
+        answered = out.stat().st_mtime
+    except OSError:
+        answered = 0
+    try:
+        delivered = (tdir / "in.jsonl").stat().st_mtime
+    except OSError:
+        delivered = 0
+    if delivered and answered <= delivered:
+        why.append("the last delivery has no answer after it yet")
+    unread = _fifo_unread(tdir / "in.fifo")
+    if unread is None:
+        why.append("cannot read the FIFO's unread count")
+    elif unread:
+        why.append(f"{unread} byte(s) of input not yet read")
+    pending = [r for r in rows
+               if (thread_key(r) == key or _resolve_entry(thread_key(r), reg) is entry)]
+    if pending:
+        why.append(f"{len(pending)} undelivered row(s) on this thread")
+    busy = [f"{c} {cmd[:60]}" for c, cmd in _descendants(pid)
+            if not any(m in cmd for m in IDLE_CHILD_OK)]
+    if busy:
+        why.append("child process(es) running: " + "; ".join(busy[:3]))
+    return why
+
+
+def _rss_mib(pid) -> int:
+    r = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True)
+    try:
+        return int(r.stdout.strip() or 0) // 1024
+    except ValueError:
+        return 0
+
+
+def idle_exit_main(argv: list) -> int:
+    """`samcloud-rail idle-exit --check` lists this seat's stream holders and
+    whether each could end now. `samcloud-rail idle-exit <thread-key>` ends
+    that ONE holder if it could, and verifies the exit. It holds the dispatch
+    lock throughout, so no delivery lands between the checks and the exit."""
+    check_only = argv[:1] == ["--check"]
+    if len(argv) != 1 or (not check_only and not re.fullmatch(r"[a-z]+-[0-9]+", argv[0])):
+        print("usage: samcloud-rail idle-exit --check | idle-exit <thread-key, e.g. thread-2618>",
+              file=sys.stderr)
+        return 2
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lockf = open(STATE_DIR / "dispatch.lock", "w")
+    fcntl.flock(lockf, fcntl.LOCK_EX)
+    reg = load_registry()
+    # The rows a dispatch pass would still consider: undelivered, past the
+    # quiet mark (a row already judged inbox-only never blocks an exit).
+    marks = load_quiet()
+    rows = [r for r in fetch_rows() if (r.get("id") or 0) > marks.get(thread_key(r), 0)]
+    if check_only:
+        for key, entry in sorted(reg.items()):
+            if entry.get("holder", "stream") != "stream" or entry.get("state", "open") != "open":
+                continue
+            why = idle_exit_refusals(key, entry, reg, rows)
+            pid = entry.get("pid")
+            print(f"{key}\tpid {pid}\t{_rss_mib(pid) if pid else 0} MiB\t"
+                  + ("eligible" if not why else "refused: " + "; ".join(why)))
+        return 0
+    key = argv[0]
+    entry = reg.get(key)
+    if not entry:
+        print(f"{key}: refused: no binding on this seat")
+        return 3
+    before = _idle_snapshot(key, entry)
+    why = idle_exit_refusals(key, entry, reg, rows)
+    if not why:
+        # A queued input read mid-turn starts its turn just after the result
+        # line: look again before acting, still under the dispatch lock.
+        time.sleep(IDLE_SETTLE_SEC)
+        if _idle_snapshot(key, entry) != before:
+            why = ["output or input moved during the check"]
+        else:
+            why = idle_exit_refusals(key, entry, reg, rows)
+    if why:
+        print(f"{key}: refused: " + "; ".join(why))
+        log(f"{key}: idle exit refused ({'; '.join(why)})")
+        return 3
+    pid, sid = entry["pid"], entry["sid"]
+    mib = _rss_mib(pid)
+    # The signal a wrap-up names for a Claude holder (`kill -TERM $PPID`),
+    # sent to the one process the checks above identified. Never escalated.
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(300):
+        if not _pid_alive(pid):
+            break
+        time.sleep(0.1)
+    if _pid_alive(pid):
+        print(f"{key}: TERM sent to pid {pid}; it has not exited after 30 s. Not escalated: "
+              "read its output before acting again.")
+        log(f"{key}: idle exit: TERM sent, pid {pid} still alive after 30 s")
+        return 4
+    now = int(time.time())
+    entry["state"], entry["closed_at"], entry["close_why"] = "closed", now, "idle exit"
+    plane = None
+    for _ in range(50):              # the launcher PATCHes `closed` as the process exits
+        plane = _plane_binding(key)
+        if plane and plane.get("state") == "closed":
+            break
+        time.sleep(0.2)
+    if not plane or plane.get("state") != "closed":
+        post_binding(key, entry, "closed")
+        plane = _plane_binding(key)
+    release_dead_claims(key)
+    save_registry(reg)
+    conv = str((plane or {}).get("conversation_id") or (plane or {}).get("conversation") or "")
+    ok = bool(plane and plane.get("state") == "closed" and conv and sid.startswith(conv)
+              and session_file_exists(sid))
+    print(f"{key}: {'closed' if ok else 'ended, binding unconfirmed'} · pid {pid} "
+          f"(~{mib} MiB) · conversation {sid} kept for resume")
+    log(f"{key}: idle exit by the owner · pid {pid} ~{mib} MiB · conversation {sid} kept"
+        + ("" if ok else " · plane binding not confirmed closed"))
+    return 0 if ok else 5
+
+
 def main() -> None:
     trigger = "manual"
     if not sys.stdin.isatty():
@@ -2870,4 +3106,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["idle-exit"]:
+        sys.exit(idle_exit_main(sys.argv[2:]))
     main()
