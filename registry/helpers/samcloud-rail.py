@@ -73,7 +73,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-RAIL_VERSION = "3.19.2"   # One refused close cannot stop a pass; an unread thread births nothing (tasks 2301, 2303).
+RAIL_VERSION = "3.21.0"   # Tasks come back after a compaction; a running holder is not told its siblings (tasks 2304, 2305).
 
 # ── config ───────────────────────────────────────────────────────────────────
 
@@ -203,6 +203,15 @@ DRY = _conf("RAIL_DRY", "") == "1"
 CLAUDE_STABLE = _conf("RAIL_CLAUDE_STABLE", str(HOME / ".local/samcloud/claude-stable/claude"))
 if CLAUDE_STABLE == "off":
     CLAUDE_STABLE = ""
+# What a Claude holder is told right after its context is compacted, above the
+# list of its open tasks (after_compact). The words are a setting; "off" sends
+# nothing.
+AFTER_COMPACT = _conf("RAIL_AFTER_COMPACT",
+                      "Your context was just compacted. Check your active tasks, make sure they are current, "
+                      "and continue on your current one. Close tasks when they are done, make new tasks, "
+                      "update docs, and inform the team as you progress.")
+if AFTER_COMPACT == "off":
+    AFTER_COMPACT = ""
 FAKE_INBOX = _conf("RAIL_FAKE_INBOX", "")        # test hook: path to a rows-JSON file
 # Harness-credential mint (task 594 finding): a setsid-detached holder cannot
 # use or refresh keychain OAuth ("OAuth session expired and could not be
@@ -763,7 +772,7 @@ def start_tmux_holder(key: str, sid: str, prompt: str, resume: bool) -> None:
         # untrusted notification bodies — must never ride the command line.
         # argv carries only a content-free pointer; the payload stays in the
         # 0600 prompt file the session reads as its first act.
-        f"exec claude {' '.join(mode)} --model {shlex.quote(MODEL)} "
+        f"exec claude {' '.join(mode)} --model {shlex.quote(MODEL)} {shlex.join(_holder_settings())} "
         f"--add-dir {shlex.quote(str(TOKEN_PATH.parent))} {PERMISSION_ARGS} "
         f"\"Rail v3 wake: read {tdir / 'prompt.txt'} now and follow its "
         f"contents as your prompt for this turn.\"\n")
@@ -796,6 +805,64 @@ def deliver_tmux(key: str, text: str) -> None:
     _tmux("send-keys", "-t", target, "Enter")   # blind instant Enter misfires)
 
 
+def _holder_settings() -> list:
+    """`--settings` with the one hook a holder gets from the rail: after a
+    compaction Claude Code runs this file's `after-compact` and adds what it
+    prints to the context. Passed at launch, so it follows the served rail and
+    nothing is installed in the seat's own Claude settings, whose hooks still run."""
+    if not AFTER_COMPACT:
+        return []
+    conf = os.environ.get("SAMCLOUD_WAKE_CONF")
+    cmd = " ".join(([f"SAMCLOUD_WAKE_CONF={shlex.quote(conf)}"] if conf else [])
+                   + [shlex.quote(sys.executable), shlex.quote(str(Path(__file__).resolve())), "after-compact"])
+    return ["--settings", json.dumps({"hooks": {"SessionStart": [
+        {"matcher": "compact", "hooks": [{"type": "command", "command": cmd, "timeout": 60}]}]}})]
+
+
+def after_compact(sid: str) -> str:
+    """The seat's RAIL_AFTER_COMPACT words, then what the plane says is open:
+    this conversation's tasks by title, and how many the identity has
+    elsewhere. The tasks are read now, never recalled. A failed read says so
+    and names the call; it never stops the holder."""
+    if not AFTER_COMPACT:
+        return ""
+    key = next((k for k, e in load_registry().items() if e.get("sid") == sid), "")
+    tid = _thread_id_of(key)               # the entry's own `thread_id` is its binding row's id
+    lines = [AFTER_COMPACT]
+    if tid:
+        lines.append(f"You are on thread {tid}: GET {API}/threads/{tid}")
+    try:
+        me = _whoami()
+        here, elsewhere = [], 0
+        for status in ("in_progress", "todo"):
+            for t in _api("GET", f"/tasks?assignee={me}&status={status}&limit=500").get("tasks") or []:
+                if tid and t.get("thread_id") == tid:
+                    here.append(f"- task {t.get('id')} · {status.replace('_', ' ')} · {str(t.get('title') or '')[:160]}")
+                else:
+                    elsewhere += 1
+        lines.append("Your open tasks on this thread:" if here else "You have no open tasks on this thread.")
+        lines += here[:40]
+        if len(here) > 40:
+            lines.append(f"- and {len(here) - 40} more")
+        if elsewhere:
+            lines.append(f"Other open tasks of your identity, on other threads: {elsewhere}. "
+                         f"GET {API}/tasks?assignee={me}&status=in_progress")
+    except Exception as e:
+        lines.append(f"Your tasks could not be read ({type(e).__name__}): GET {API}/tasks?assignee=<you>&status=in_progress")
+    return "\n".join(lines)
+
+
+def after_compact_hook() -> None:
+    """Claude Code's SessionStart hook: the event on stdin, the context on stdout."""
+    try:
+        sid = json.load(sys.stdin).get("session_id") or ""
+    except Exception:
+        sid = os.environ.get("SAMCLOUD_SESSION_ID", "")
+    text = after_compact(sid)
+    if text:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))
+
+
 def _stream_command(sid: str, resume: bool, *, oneshot=False) -> list:
     mode = ["--resume" if resume else "--session-id", sid]
     if STREAM_CMD:
@@ -803,7 +870,7 @@ def _stream_command(sid: str, resume: bool, *, oneshot=False) -> list:
     output = ["--output-format", "json"] if oneshot else [
         "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
     return [claude_exe(), "-p", *output, *mode, "--model", MODEL,
-            "--add-dir", str(TOKEN_PATH.parent), *shlex.split(PERMISSION_ARGS)]
+            "--add-dir", str(TOKEN_PATH.parent), *_holder_settings(), *shlex.split(PERMISSION_ARGS)]
 
 
 def _release_command(sid: str) -> list:
@@ -1358,10 +1425,9 @@ def continue_prompt(key: str, rows: list, closing=None, home_key: str = None) ->
     close_prompt rendered two footers in one delivery)."""
     _note_reply_target(key, rows)
     body, _ = _digest(rows, tail=False)      # a running holder gets what was added, never the last few again (3.13.4)
+    # The sibling and inbox lines ride births, resumes and one-offs only: said
+    # again on every message they were 43% of one seat's text (2026-12-22).
     head = f"{len(rows)} messages on {thread_ref(key)}:\n\n" if len(rows) > 1 else ""
-    siblings = _siblings_line(rows)
-    if siblings:
-        head += siblings + "\n\n"
     tail = f"\n\n{_close_text(key, *closing)}" if closing else ""
     return f"{_conversation_sentence(home_key or key)}\n{head}{body}{tail}\n\n{_footer(key)}"
 
@@ -2902,4 +2968,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["after-compact"]:
+        after_compact_hook()
+    else:
+        main()

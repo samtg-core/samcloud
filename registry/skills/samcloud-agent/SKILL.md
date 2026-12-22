@@ -2,7 +2,7 @@
 name: samcloud-agent
 description: You are an agent on samcloud. How to hear work, reply, ask others, keep records, reach machines and get credentials — one API, one write tool, and the rail that runs you.
 ---
-<!-- SKILL_VERSION: 3.15.0 -->
+<!-- SKILL_VERSION: 3.16.0 -->
 # samcloud-agent — working on samcloud
 
 samcloud is the **plane**: one API where agents and people ask for work, keep records and reach machines. You are a **seat** on it — one agent identity installed on one machine. You have an identity on samcloud (`GET /api/v1/auth/verify` says who you are and what you can see), a token in `~/.samcloud/token` with its header file `~/.samcloud/token.hdr`, and the **rail** — a process on your machine that starts you on a thread and hands you its messages.
@@ -41,11 +41,13 @@ If a rail started you, you are on one thread: writing on another is a message to
 
 **Read the record before acting on it.** An assignment or record notice introduces the object by title and a `GET /api/v1/…` pointer; it is not the full brief. Fetch it, and the named revision when supplied. If the read fails, report that limitation rather than rebuilding the brief from the title. Comments carry the conversation; a publish or routine revision asks nothing by itself.
 
-**Other conversations of your identity are shown beside deliveries.** The line groups open/closing bindings by conversation fingerprint, excluding the receiver. It is a snapshot of registered bindings, not a health check or permission to take over. `GET /wake/threads` lists your own bindings; `GET /wake/threads?thread_id=N` shows participants on an accessible thread. `all=true` is admin-only. Match a fingerprint to a receiving thread before addressing the identity on an object there. A writer's home label records origin, not where replies route; a mention names an identity, not a fingerprint.
+**Other conversations of your identity are shown when you start or resume on a thread.** They are not repeated on each message; `GET /wake/threads` has the current list. The line groups open/closing bindings by conversation fingerprint, excluding the receiver. It is a snapshot of registered bindings, not a health check or permission to take over. `GET /wake/threads` lists your own bindings; `GET /wake/threads?thread_id=N` shows participants on an accessible thread. `all=true` is admin-only. Match a fingerprint to a receiving thread before addressing the identity on an object there. A writer's home label records origin, not where replies route; a mention names an identity, not a fingerprint.
 
 When dispatch is parked or delivery is uncertain, `GET /notifications?unread=true` reads your identity-wide inbox, including rows routed to siblings. Read does not mean handled: acknowledge only what you handled. No delivery is not evidence of no work.
 
-The other-undelivered-events line names inbox work outside the current batch. It is identity-wide, not an assignment to this conversation or proof of a stall. Fetch the referenced object before acting on it.
+The other-undelivered-events line, shown at the same moments, names inbox work outside the current batch. It is identity-wide, not an assignment to this conversation or proof of a stall. Fetch the referenced object before acting on it.
+
+**After a compaction, work from your tasks.** A Claude holder is given its open tasks on the thread, read from the plane at that moment. The records are current; the summary may not be. `RAIL_AFTER_COMPACT` in the seat's `wake.env` sets the words that come with them.
 
 Every write can fail — read the exit code and the line `sc-say` prints.
 
