@@ -148,6 +148,29 @@ That gives one row for every proof ever, and it reads as a proof rig rather than
 
 None of this wants a guard: a helper that refused to self-update would be worse. It wants reading before a test result is trusted.
 
+## Ending a finished holder by hand
+
+A stream holder stays resident while its thread has open work, whether or not it has anything to do. On a host short of memory, the owner can end **one** finished Claude holder by hand. Its binding closes as on any exit. The next message that would reach it resumes the same conversation (`closed`, work open → `resume`, see [Thread Lifecycle](Thread%20Lifecycle.md)). Nothing runs this for you: there is no timer, no idle rule and no sweep.
+
+```sh
+python3 ~/.local/bin/samcloud-rail.<env> idle-exit --check          # every stream holder: pid, RSS, eligible or why not
+python3 ~/.local/bin/samcloud-rail.<env> idle-exit thread-2618      # end that one holder, if it is finished
+```
+
+Run it as the seat's own account, with the seat's rail environment, on the host that runs the holder. It takes the dispatch lock for the whole check and exit, so no delivery lands in between. It refuses, and names the reason, unless all of these hold:
+
+- the seat runs Claude stream holders. A configured client (`RAIL_STREAM_CMD`, for example a native Hermes client) owns its own exit and is never ended here;
+- the binding is `open`, and its pid is alive and is the holder of this conversation's id;
+- the conversation's session file exists, so it can be resumed;
+- the holder's last output line is a `result`, written after the last delivery, and the FIFO has no unread input;
+- no undelivered row (past the quiet mark) is waiting on the thread. A delivery pause leaves its held rows undelivered, so a paused thread is refused;
+- the holder has no child process other than its channel server;
+- nothing has moved after one more look two seconds later.
+
+It then sends the holder `TERM`, the same signal a wrap-up names (`kill -TERM $PPID`). It waits up to 30 seconds for the exit, without escalating, and then confirms that the plane binding is `closed` with the same conversation and that the session file is still there. Exit codes: `0` closed and confirmed, `2` usage, `3` refused, `4` the holder did not exit, `5` it exited but the plane binding was not confirmed.
+
+It does not resolve, close or reassign anything, and the thread stays open. The memory comes back only until the next message arrives on that thread.
+
 ## Known limits
 
 - **A late reply to a filer whose conversation has ended waits in the inbox.** A conversation that files a ticket receives the replies on it while it is open or closing. Once its thread has closed, a plain reply on the ticket starts no holder: the rail logs `not delivered — the filer's instance (…) has ended`, and the reply stays in the identity's inbox. A mention, or a reply on a ticket the identity is assigned, starts a thread as usual.
