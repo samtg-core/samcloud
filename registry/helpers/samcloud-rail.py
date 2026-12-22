@@ -921,6 +921,16 @@ def start_stream_holder(key: str, sid: str, prompt: str, resume: bool):
 def deliver_stream(key: str, text: str) -> None:
     tdir = STATE_DIR / "threads" / key
     fifo = tdir / "in.fifo"
+    # Delivery watermark: where the holder's current output stood before this
+    # input went in. Anything it answers with lands past that offset, which is
+    # what lets `idle-exit` tell a result for this delivery from an older one.
+    mark = {}
+    try:
+        outs = sorted(tdir.glob("out-*.jsonl"), key=lambda q: q.stat().st_mtime)
+        if outs:
+            mark = {"out": outs[-1].name, "out_size": outs[-1].stat().st_size}
+    except OSError:
+        pass
     msg = json.dumps({"type": "user",
                       "message": {"role": "user", "content": text}}) + "\n"
     data = msg.encode()
@@ -956,7 +966,7 @@ def deliver_stream(key: str, text: str) -> None:
     # record — append-only, one JSON line per delivery, audit-grade.
     try:
         with open(tdir / "in.jsonl", "a") as f:
-            f.write(json.dumps({"ts": int(time.time()), "chars": len(text),
+            f.write(json.dumps({"ts": int(time.time()), "chars": len(text), **mark,
                                 "text": text}, ensure_ascii=False) + "\n")
     except OSError as e:
         log(f"{key}: in.jsonl append failed (non-fatal): {e}")
@@ -2785,25 +2795,53 @@ IDLE_TRAILING_OK = {("system", "commands_changed")}
 
 
 def _last_event(path: Path):
-    """The last JSON object in a holder generation's stream-json output,
-    passing over trailing harness broadcasts (IDLE_TRAILING_OK)."""
+    """(event, end, skipped) for the last JSON object in a holder generation's
+    stream-json output: the event, the byte offset where its line ends, and
+    whether trailing harness broadcasts (IDLE_TRAILING_OK) were passed over.
+    (None, 0, False) when it cannot be read."""
     try:
         with open(path, "rb") as f:
-            f.seek(max(0, os.fstat(f.fileno()).st_size - 65536))
-            tail = f.read().decode("utf-8", "replace")
+            size = os.fstat(f.fileno()).st_size
+            start = max(0, size - 65536)
+            f.seek(start)
+            tail = f.read()
+    except OSError:
+        return None, 0, False
+    end, skipped = start + len(tail), False
+    lines = tail.split(b"\n")
+    for i in range(len(lines) - 1, -1, -1):
+        line = lines[i]
+        line_end = start + sum(len(x) + 1 for x in lines[:i]) + len(line)
+        if not line.strip():
+            continue
+        try:
+            ev = json.loads(line.decode("utf-8", "replace"))
+        except ValueError:
+            return None, 0, skipped
+        if not isinstance(ev, dict):
+            return None, 0, skipped
+        if (ev.get("type"), ev.get("subtype")) in IDLE_TRAILING_OK:
+            skipped = True
+            continue
+        return ev, line_end, skipped
+    return None, 0, skipped
+
+
+def _last_delivery(tdir: Path):
+    """The last delivery record in `in.jsonl` (its watermark fields), or None."""
+    try:
+        with open(tdir / "in.jsonl", "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 1048576))
+            lines = f.read().splitlines()
     except OSError:
         return None
-    for line in reversed(tail.splitlines()):
+    for line in reversed(lines):
         if line.strip():
             try:
-                ev = json.loads(line)
+                rec = json.loads(line.decode("utf-8", "replace"))
             except ValueError:
                 return None
-            if not isinstance(ev, dict):
-                return None
-            if (ev.get("type"), ev.get("subtype")) in IDLE_TRAILING_OK:
-                continue
-            return ev
+            return {k: rec.get(k) for k in ("ts", "out", "out_size")} if isinstance(rec, dict) else None
     return None
 
 
@@ -2935,19 +2973,27 @@ def idle_exit_refusals(key: str, entry: dict, reg: dict, rows: list) -> list:
     if not (out.is_file() and (tdir / "in.jsonl").is_file() and (tdir / "in.fifo").exists()):
         why.append("no output, delivery log or FIFO to read the holder's state from")
         return why
-    last = _last_event(out)
+    last, last_end, skipped = _last_event(out)
     if not last or last.get("type") != "result":
         why.append(f"turn in progress (last event: {(last or {}).get('type')})")
-    try:
-        answered = out.stat().st_mtime
-    except OSError:
-        answered = 0
-    try:
-        delivered = (tdir / "in.jsonl").stat().st_mtime
-    except OSError:
-        delivered = 0
-    if delivered and answered <= delivered:
-        why.append("the last delivery has no answer after it yet")
+    mark = _last_delivery(tdir)
+    if mark and mark.get("out") == out.name and isinstance(mark.get("out_size"), int):
+        # The result itself must lie past where the output stood when the
+        # last input went in.
+        if last_end <= mark["out_size"]:
+            why.append("the last delivery has no result after it yet")
+    elif skipped:
+        # Without a watermark only the file's mtime dates the result, and a
+        # broadcast after it moves that mtime: ambiguous, so refuse.
+        why.append("a broadcast follows the result and the last delivery has no output watermark")
+    else:
+        try:
+            answered = out.stat().st_mtime
+            delivered = (tdir / "in.jsonl").stat().st_mtime
+        except OSError:
+            answered, delivered = 0, 1
+        if answered <= delivered:
+            why.append("the last delivery has no answer after it yet")
     unread = _fifo_unread(tdir / "in.fifo")
     if unread is None:
         why.append("cannot read the FIFO's unread count")

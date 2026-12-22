@@ -137,6 +137,9 @@ for line in sys.stdin:
     if m == "child":                             # background work that only LOOKS like the channel
         _sp.Popen([sys.executable, os.path.join(T, "work.py"), "--log", "samcloud-channel"],
                   stdin=_sp.DEVNULL, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+    if m == "readbroadcast":                     # input read, no answer yet, then a broadcast
+        sys.stdout.write(json.dumps({"type": "system", "subtype": "commands_changed"}) + "\n"); sys.stdout.flush()
+        continue
     if m == "hold":                              # a turn still running: no result line yet
         sys.stdout.write(json.dumps({"type": "assistant", "message": {"content": "..."}}) + "\n"); sys.stdout.flush()
         continue
@@ -2107,7 +2110,28 @@ sys.exit(_rc)
         rc, out = rig.idle_exit("--check")
         check("a trailing commands_changed broadcast does not read as a turn",
               any(l.startswith(KI) and l.endswith("eligible") for l in out.splitlines()), out[-300:])
+        inlog = rig.state / "threads" / KI / "in.jsonl"
+        saved = inlog.read_text()
+        last_rec = json.loads(saved.splitlines()[-1])
+        check("each delivery records the output watermark it went in at",
+              isinstance(last_rec.get("out_size"), int) and str(last_rec.get("out", "")).startswith("out-"),
+              {k: last_rec.get(k) for k in ("out", "out_size")})
+        legacy = saved.splitlines()
+        legacy[-1] = json.dumps({k: v for k, v in last_rec.items() if k not in ("out", "out_size")})
+        inlog.write_text("\n".join(legacy) + "\n")
+        rc, out = rig.idle_exit(KI)
+        check("a broadcast after the result with no watermark is ambiguous: refused",
+              rc == 3 and "no output watermark" in out and rig.alive(pid0), out[-300:])
+        inlog.write_text(saved)
+        rig.mode("readbroadcast")
+        rig.row(960, "ticket.commented", "read, unanswered, then a broadcast", actor="alice")
+        rig.dispatch()
+        rc, out = rig.idle_exit(KI)
+        check("input read but unanswered, then a broadcast: refused (the result predates the delivery)",
+              rc == 3 and "no result after it yet" in out and rig.alive(pid0), out[-300:])
         rig.mode("ok")
+        rig.row(960, "ticket.commented", "answered now", actor="alice")
+        rig.dispatch()
 
         waiting = rig.row(960, "ticket.commented", "not delivered yet", actor="alice")
         rc, out = rig.idle_exit(KI)

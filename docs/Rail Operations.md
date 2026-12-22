@@ -163,7 +163,7 @@ Run it as the seat's own account, with the seat's rail environment, on the host 
 - the binding is `open` here and on the plane, for this host, this conversation and this pid;
 - the conversation's session file exists, so it can be resumed;
 - the holder's output file, delivery log and FIFO all exist. Missing evidence is a refusal, never a pass;
-- the holder's last output event is a `result`, written after the last delivery. A trailing `system`/`commands_changed` broadcast is passed over. Any other event after the result, such as `init`, `thinking_tokens` or a task update, counts as more work;
+- the holder's last output event is a `result`, and the result itself lies past the output watermark the last delivery recorded. Each line in `in.jsonl` now carries `out` and `out_size`: where the holder's output stood before that input went in. A trailing `system`/`commands_changed` broadcast is passed over. With a broadcast after the result and no watermark (a delivery from before this change), the case is ambiguous and is refused. Any other event after the result, such as `init`, `thinking_tokens` or a task update, counts as more work;
 - the FIFO has no unread input;
 - no unread row on any of the thread's member objects is undelivered (`delivered_to` empty). This reads the ordinary per-object inbox, so rows held by a delivery pause count. A page at the cap (`RAIL_IDLE_INBOX_LIMIT`, 200) or a failed read is a refusal;
 - the process table reads completely, and the holder has no child except its channel server: a direct child running exactly `python ~/.local/bin/samcloud-channel`. A process that only mentions the channel is background work. Refusals name a child by pid and program, not by its command line;
