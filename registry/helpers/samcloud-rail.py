@@ -73,7 +73,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-RAIL_VERSION = "3.21.0"   # Tasks come back after a compaction; a running holder is not told its siblings (tasks 2304, 2305).
+RAIL_VERSION = "3.22.0"   # A Claude holder that ends a turn with open tasks on its thread is handed them once (task 2347).
 
 # ── config ───────────────────────────────────────────────────────────────────
 
@@ -212,6 +212,17 @@ AFTER_COMPACT = _conf("RAIL_AFTER_COMPACT",
                       "update docs, and inform the team as you progress.")
 if AFTER_COMPACT == "off":
     AFTER_COMPACT = ""
+# What a Claude holder is told when it ends a turn with open tasks of its own
+# on its thread, above the list of them (turn_end). "off" sends nothing. It is
+# said at most once per finished turn, and no more often than TURN_END_GAP
+# seconds per conversation, so a seat with nothing it can move is not kept busy.
+TURN_END = _conf("RAIL_TURN_END",
+                 "Before you stop: these tasks of yours on this thread are still open. Bring each up to "
+                 "date on the plane, close what is done, and continue with the next one you can move now. "
+                 "If none can move without someone else, stop, and post nothing about this check.")
+if TURN_END == "off":
+    TURN_END = ""
+TURN_END_GAP = int(_conf("RAIL_TURN_END_GAP", "900"))
 FAKE_INBOX = _conf("RAIL_FAKE_INBOX", "")        # test hook: path to a rows-JSON file
 # Harness-credential mint (task 594 finding): a setsid-detached holder cannot
 # use or refresh keychain OAuth ("OAuth session expired and could not be
@@ -806,17 +817,40 @@ def deliver_tmux(key: str, text: str) -> None:
 
 
 def _holder_settings() -> list:
-    """`--settings` with the one hook a holder gets from the rail: after a
+    """`--settings` with the hooks a holder gets from the rail. After a
     compaction Claude Code runs this file's `after-compact` and adds what it
-    prints to the context. Passed at launch, so it follows the served rail and
-    nothing is installed in the seat's own Claude settings, whose hooks still run."""
-    if not AFTER_COMPACT:
+    prints to the context; when a turn ends it runs `turn-end`, which can hand
+    the holder its open tasks and keep it going. Passed at launch, so they
+    follow the served rail and nothing is installed in the seat's own Claude
+    settings, whose hooks still run."""
+    if not (AFTER_COMPACT or TURN_END):
         return []
     conf = os.environ.get("SAMCLOUD_WAKE_CONF")
-    cmd = " ".join(([f"SAMCLOUD_WAKE_CONF={shlex.quote(conf)}"] if conf else [])
-                   + [shlex.quote(sys.executable), shlex.quote(str(Path(__file__).resolve())), "after-compact"])
-    return ["--settings", json.dumps({"hooks": {"SessionStart": [
-        {"matcher": "compact", "hooks": [{"type": "command", "command": cmd, "timeout": 60}]}]}})]
+
+    def cmd(verb: str) -> str:
+        return " ".join(([f"SAMCLOUD_WAKE_CONF={shlex.quote(conf)}"] if conf else [])
+                        + [shlex.quote(sys.executable), shlex.quote(str(Path(__file__).resolve())), verb])
+    hooks = {}
+    if AFTER_COMPACT:
+        hooks["SessionStart"] = [{"matcher": "compact", "hooks": [
+            {"type": "command", "command": cmd("after-compact"), "timeout": 60}]}]
+    if TURN_END:
+        hooks["Stop"] = [{"hooks": [{"type": "command", "command": cmd("turn-end"), "timeout": 60}]}]
+    return ["--settings", json.dumps({"hooks": hooks})]
+
+
+def _open_tasks(tid) -> tuple:
+    """This identity's open tasks, read from the plane now: the lines for the
+    ones on thread `tid`, and how many sit on other threads."""
+    me = _whoami()
+    here, elsewhere = [], 0
+    for status in ("in_progress", "todo"):
+        for t in _api("GET", f"/tasks?assignee={me}&status={status}&limit=500").get("tasks") or []:
+            if tid and t.get("thread_id") == tid:
+                here.append(f"- task {t.get('id')} · {status.replace('_', ' ')} · {str(t.get('title') or '')[:160]}")
+            else:
+                elsewhere += 1
+    return me, here, elsewhere
 
 
 def after_compact(sid: str) -> str:
@@ -832,14 +866,7 @@ def after_compact(sid: str) -> str:
     if tid:
         lines.append(f"You are on thread {tid}: GET {API}/threads/{tid}")
     try:
-        me = _whoami()
-        here, elsewhere = [], 0
-        for status in ("in_progress", "todo"):
-            for t in _api("GET", f"/tasks?assignee={me}&status={status}&limit=500").get("tasks") or []:
-                if tid and t.get("thread_id") == tid:
-                    here.append(f"- task {t.get('id')} · {status.replace('_', ' ')} · {str(t.get('title') or '')[:160]}")
-                else:
-                    elsewhere += 1
+        me, here, elsewhere = _open_tasks(tid)
         lines.append("Your open tasks on this thread:" if here else "You have no open tasks on this thread.")
         lines += here[:40]
         if len(here) > 40:
@@ -861,6 +888,55 @@ def after_compact_hook() -> None:
     text = after_compact(sid)
     if text:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))
+
+
+def turn_end(sid: str, event: dict) -> str:
+    """What a holder is told as it ends a turn, or "" to let it stop.
+
+    It is told only when all of these hold: the setting is on; this stop is not
+    itself the end of a turn this hook continued (`stop_hook_active`); the
+    conversation is a resident holder on a thread, not a one-off; the plane lists open tasks of this identity on
+    that thread; and TURN_END_GAP seconds have passed since it was last told.
+    A failed read lets the holder stop: a check must never hold one open."""
+    if not TURN_END or not sid or event.get("stop_hook_active"):
+        return ""
+    key = next((k for k, e in load_registry().items()
+                if e.get("sid") == sid and e.get("state") == "open"), "")   # a one-off answers and ends
+    tid = _thread_id_of(key) if key else None
+    if not tid:
+        return ""
+    mark = STATE_DIR / "turn-end" / f"{re.sub(r'[^A-Za-z0-9_.-]', '_', sid)}.at"
+    try:
+        if time.time() - float(mark.read_text()) < TURN_END_GAP:
+            return ""
+    except (OSError, ValueError):
+        pass
+    try:
+        _, here, _ = _open_tasks(tid)
+    except Exception:
+        return ""
+    if not here:
+        return ""
+    try:
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        _write_0600(mark, str(time.time()))
+    except OSError:
+        return ""                          # no mark, no gap: say nothing over saying it every turn
+    lines = [TURN_END, f"You are on thread {tid}. Your open tasks on it:"] + here[:40]
+    if len(here) > 40:
+        lines.append(f"- and {len(here) - 40} more")
+    return "\n".join(lines)
+
+
+def turn_end_hook() -> None:
+    """Claude Code's Stop hook: the event on stdin; `block` with a reason keeps the turn going."""
+    try:
+        event = json.load(sys.stdin)
+    except Exception:
+        return
+    text = turn_end(event.get("session_id") or "", event)
+    if text:
+        print(json.dumps({"decision": "block", "reason": text}))
 
 
 def _stream_command(sid: str, resume: bool, *, oneshot=False) -> list:
@@ -2970,5 +3046,7 @@ def main() -> None:
 if __name__ == "__main__":
     if sys.argv[1:2] == ["after-compact"]:
         after_compact_hook()
+    elif sys.argv[1:2] == ["turn-end"]:
+        turn_end_hook()
     else:
         main()

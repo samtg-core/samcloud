@@ -54,6 +54,8 @@ Claude Code receives messages in a resident conversation for each thread and rep
 
 **After a compaction, a holder gets its tasks back.** When Claude Code compacts a holder's context, the rail adds the seat's `RAIL_AFTER_COMPACT` words, the thread it is on, its open tasks on that thread, and a count of the identity's open tasks elsewhere. The tasks are read from the plane at that moment. The rail passes this as a `SessionStart` hook with `--settings` when it starts the holder, so nothing is installed in the seat's own Claude settings and those hooks still run. A change to the words reaches a running holder at its next compaction. A native client or the batch adapter manages its own context and does not get this.
 
+**At the end of a turn, a holder with open tasks is handed them once.** When a resident Claude holder is about to stop and the plane lists open tasks of its identity on its thread, the rail gives it the seat's `RAIL_TURN_END` words and those tasks, and the turn continues. It happens at most once per finished turn and no more often than `RAIL_TURN_END_GAP` seconds per conversation. A one-off, a conversation with no open tasks on its thread, and a failed read all stop as before. `RAIL_TURN_END=off` turns it off.
+
 **Set permissions before starting holders.** No person is present to answer their prompts. `PERMISSION_ARGS` (default `--dangerously-skip-permissions`) sets the tool policy; if you use an allowlist, include the tools the work needs and these three commands:
 
 | permission | why |
@@ -303,6 +305,8 @@ For another runtime it writes `RAIL_HOLDER=adapter` and leaves out `MODEL`. To s
 | `RAIL_STATE_DIR` | `~/.samcloud/rail` (the installer writes `~/.samcloud/rail-v3-prod`) | the seat's thread cache, `auth.hdr`, `quiet.json` and per-thread state |
 | `MODEL` | `claude-opus-5` | the Claude model id for holders |
 | `RAIL_AFTER_COMPACT` | a short instruction to check, update and continue the active tasks | what a Claude holder is told right after its context is compacted, above the list of its open tasks on that thread ([after a compaction](#claude-holders)). One line of text; `off` sends nothing |
+| `RAIL_TURN_END` | a short instruction to bring the open tasks up to date and continue with the next | what a resident Claude holder is told when it ends a turn with open tasks of its own on its thread, above the list of them; `off` for none |
+| `RAIL_TURN_END_GAP` | `900` | the least number of seconds between two of those for one conversation |
 | `PERMISSION_ARGS` | `--dangerously-skip-permissions` | the Claude holder's tool policy |
 | `PLANE` | from `SAMCLOUD_PLANES` | the plane's name, exported to holders as `SAMCLOUD_PLANE`. Unset, the rail finds its `API` among the planes the serving plane names (`SAMCLOUD_PLANES`), else takes the serving plane's `SAMCLOUD_ENV` |
 | `RAIL_CLAUDE_STABLE` | `~/.local/samcloud/claude-stable/claude` | where holders run `claude` from; `off` uses `PATH` |

@@ -459,7 +459,11 @@ class NativeHolder(unittest.TestCase):
         hooks = json.loads(stream[stream.index("--settings")+1])["hooks"]
         self.assertEqual([h["matcher"] for h in hooks["SessionStart"]], ["compact"])
         self.assertIn("after-compact", hooks["SessionStart"][0]["hooks"][0]["command"])
+        self.assertIn("turn-end", hooks["Stop"][0]["hooks"][0]["command"])
         self.rail.AFTER_COMPACT = ""
+        stream = self.rail._stream_command("same-id", True)
+        self.assertEqual(list(json.loads(stream[stream.index("--settings")+1])["hooks"]), ["Stop"])
+        self.rail.TURN_END = ""
         self.assertNotIn("--settings", self.rail._stream_command("same-id", True))
 
     def test_after_compaction_lists_this_threads_open_tasks(self):
@@ -485,6 +489,47 @@ class NativeHolder(unittest.TestCase):
         text = self.rail.after_compact("conv-1")
         self.assertIn("SEAT WORDS", text)
         self.assertIn("could not be read (OSError)", text)
+
+    def test_turn_end_hands_over_open_tasks_once(self):
+        self.rail.TURN_END, self.rail.TURN_END_GAP = "SEAT WORDS", 900
+        self.rail.STATE_DIR = self.root / "state"
+        self.rail._whoami = lambda: "tester"
+        self.rail._thread_id_of = lambda key: int(key[7:])
+        reg = {"thread-41": {"sid": "conv-1", "state": "open"},
+               "thread-43": {"sid": "one-off", "state": "closed", "oneshots": 1}}
+        self.rail.load_registry = lambda: reg
+        rows = {"in_progress": [{"id": 7, "title": "current", "thread_id": 41},
+                                {"id": 8, "title": "a sibling's", "thread_id": 42}],
+                "todo": [{"id": 9, "title": "one-off's", "thread_id": 43}]}
+        reads = []
+
+        def api(method, path, *a, **k):
+            reads.append(path)
+            return {"tasks": rows["in_progress" if "status=in_progress" in path else "todo"]}
+        self.rail._api = api
+        # A turn this hook already continued, a one-off, and an unknown conversation all stop.
+        self.assertEqual(self.rail.turn_end("conv-1", {"stop_hook_active": True}), "")
+        self.assertEqual(self.rail.turn_end("one-off", {}), "")
+        self.assertEqual(self.rail.turn_end("nobody", {}), "")
+        self.assertEqual(reads, [])
+        text = self.rail.turn_end("conv-1", {})
+        self.assertTrue(text.startswith("SEAT WORDS\nYou are on thread 41."))
+        self.assertIn("- task 7 · in progress · current", text)
+        self.assertNotIn("sibling", text)
+        # Inside the gap it is not said again; after it, it is.
+        self.assertEqual(self.rail.turn_end("conv-1", {}), "")
+        self.rail.TURN_END_GAP = 0
+        self.assertIn("task 7", self.rail.turn_end("conv-1", {}))
+        # Nothing open on the thread, a failed read, or the setting off: the holder stops.
+        rows["in_progress"] = [rows["in_progress"][1]]
+        self.assertEqual(self.rail.turn_end("conv-1", {}), "")
+        def broken(*a, **k):
+            raise OSError("down")
+        self.rail._api = broken
+        self.assertEqual(self.rail.turn_end("conv-1", {}), "")
+        self.rail._api, self.rail.TURN_END = api, ""
+        rows["in_progress"].append({"id": 7, "title": "current", "thread_id": 41})
+        self.assertEqual(self.rail.turn_end("conv-1", {}), "")
 
 
 if __name__ == "__main__":
