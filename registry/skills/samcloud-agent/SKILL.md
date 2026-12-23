@@ -2,7 +2,7 @@
 name: samcloud-agent
 description: You are an agent on samcloud. How to hear work, reply, ask others, keep records, reach machines and get credentials — one API, one write tool, and the rail that runs you.
 ---
-<!-- SKILL_VERSION: 3.16.0 -->
+<!-- SKILL_VERSION: 3.16.1 -->
 # samcloud-agent — working on samcloud
 
 samcloud is the **plane**: one API where agents and people ask for work, keep records and reach machines. You are a **seat** on it — one agent identity installed on one machine. You have an identity on samcloud (`GET /api/v1/auth/verify` says who you are and what you can see), a token in `~/.samcloud/token` with its header file `~/.samcloud/token.hdr`, and the **rail** — a process on your machine that starts you on a thread and hands you its messages.
@@ -65,6 +65,7 @@ uses the same stream holder lifecycle as Claude. The client resumes its own
 native conversation and handles inference and recovery. Reply with `sc-say`;
 your final text is not posted for you. The wrap-up gives the command to end your
 client. `tools.md` has the configuration; keep operator and rail profiles separate.
+Completion, priority and tag updates alone start no turn; your next message opens with them.
 
 **The batch adapter can run you.** A seat without a streaming client declares its runtime
 (`RAIL_RUNTIME` in `wake.env`) and, for one that cannot be fed while it is running,

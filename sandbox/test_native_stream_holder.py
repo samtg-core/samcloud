@@ -256,6 +256,78 @@ class NativeHolder(unittest.TestCase):
         self.assertEqual(self.history()["stored"], native)
         self.assertEqual(self.history()["history"][-1], "RESUME 2")
 
+    def status(self, row_id, status="done"):
+        return {"id": row_id, "event_type": "task.updated", "task_id": 43, "actor": "peer",
+                "payload": {"status": status, "changed": ["status"]}}
+
+    def saved(self):
+        return [r["id"] for r in self.rail._read_status_context(self.key)["rows"]]
+
+    def test_status_only_waits_for_the_next_message(self):
+        self.dispatch(1)
+        self.wait_for(lambda: len(self.history()["history"]) == 1)
+        with patch.object(self.rail, "deliver_stream", side_effect=AssertionError("started a turn")):
+            self.assertEqual(self.rail.dispatch(self.key, [self.status(2)], self.reg), "idle")
+        self.assertEqual(self.saved(), [2])
+        self.assertIn(("POST", "/notifications/delivered",
+                       {"ids": [2], "conversation_id": self.reg[self.key]["sid"]}), self.calls)
+        # A send that fails keeps the saved change for the retry.
+        with patch.object(self.rail, "deliver_stream", side_effect=OSError("FIFO unavailable")):
+            with self.assertRaises(OSError):
+                self.dispatch(3)
+        self.assertEqual(self.saved(), [2])
+        self.assertEqual(self.dispatch(3), "continue")
+        self.wait_for(lambda: len(self.history()["history"]) == 2)
+        text = self.history()["history"][1]
+        self.assertIn('"status": "done"', text)
+        self.assertTrue(text.endswith("CONTINUE 3"))
+        self.assertEqual(self.saved(), [])
+        self.dispatch(4)
+        self.wait_for(lambda: len(self.history()["history"]) == 3)
+        self.assertEqual(self.history()["history"][2], "CONTINUE 4")
+        self.assertEqual(len(self.processes), 1)
+
+    def test_status_only_starts_no_client_and_rides_the_birth(self):
+        self.assertEqual(self.rail.dispatch(self.key, [self.status(1)], self.reg), "idle")
+        self.assertFalse(self.processes)
+        self.assertEqual(self.dispatch(2), "wake")
+        self.wait_for(lambda: bool(self.history()["history"]))
+        self.assertIn('"status": "done"', self.history()["history"][0])
+        self.assertEqual(self.saved(), [])
+
+    def test_status_only_on_a_finished_thread_starts_no_oneshot(self):
+        self.rail._object_open.return_value = False
+        self.assertEqual(self.rail.dispatch(self.key, [self.status(1)], self.reg), "idle")
+        self.assertFalse(self.processes)
+        self.assertEqual(self.dispatch(2), "oneshot")
+        self.processes[0].wait(8)
+        self.assertIn('"status": "done"', self.history()["history"][0])
+        self.assertEqual(self.saved(), [])
+
+    def test_status_only_close_still_ends_a_running_client(self):
+        self.dispatch(1)
+        self.rail.close_signal.return_value = ("peer", "done")
+        self.assertEqual(self.rail.dispatch(self.key, [self.status(2)], self.reg), "closing")
+        self.processes[0].wait(8)
+        self.assertEqual(self.history()["history"][-1], "ENDCLIENT")
+
+    def test_thread_found_done_still_ends_a_running_client(self):
+        self.dispatch(1)
+        self.rail._thread_done.return_value = "done"
+        self.assertEqual(self.rail.dispatch(self.key, [self.status(2)], self.reg), "closing")
+        self.processes[0].wait(8)
+
+    def test_reopen_cancel_and_mixed_deliveries_reach_the_client(self):
+        self.dispatch(1)
+        for row_id, status in ((2, "todo"), (3, "cancelled")):
+            self.assertEqual(self.rail.dispatch(self.key, [self.status(row_id, status)], self.reg),
+                             "continue")
+        self.assertEqual(self.rail.dispatch(self.key, [self.status(4), self.row(5)], self.reg),
+                         "continue")
+        self.wait_for(lambda: len(self.history()["history"]) == 4)
+        self.assertEqual(self.history()["history"][1:], ["CONTINUE 2", "CONTINUE 3", "CONTINUE 4"])
+        self.assertEqual(self.saved(), [])
+
     def test_wrap_up_closes_through_existing_launcher(self):
         self.dispatch(1)
         self.rail.close_signal.return_value = ("peer", "done")

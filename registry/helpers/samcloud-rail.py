@@ -73,7 +73,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-RAIL_VERSION = "3.21.0"   # Tasks come back after a compaction; a running holder is not told its siblings (tasks 2304, 2305).
+RAIL_VERSION = "3.22.0"   # A status-only change starts no turn on a native client either (ticket 1403).
 
 # ── config ───────────────────────────────────────────────────────────────────
 
@@ -2035,7 +2035,7 @@ def start_oneshot(key: str, entry: dict, rows: list, thread_id) -> None:
     ts = int(time.time())
     stamp = int(time.time() * 1000)          # two one-offs in one second kept distinct files (3.11.3)
     inp = tdir / f"oneshot-{stamp}.in.txt"
-    inp.write_text(oneshot_prompt(key, rows, fresh=bool(entry.get("fresh")) and not session_file_exists(entry["sid"])))
+    inp.write_text(_status_context_text(key) + oneshot_prompt(key, rows, fresh=bool(entry.get("fresh")) and not session_file_exists(entry["sid"])))
     ids = json.dumps([int(r["id"]) for r in rows])
     hdr = STATE_DIR / "auth.hdr"
     resume = session_file_exists(entry["sid"]) or not entry.get("fresh")
@@ -2056,6 +2056,7 @@ def start_oneshot(key: str, entry: dict, rows: list, thread_id) -> None:
                      start_new_session=True, cwd=HOLDER_CWD,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL)
+    _clear_status_context(key, entry["sid"])
     if STREAM_CMD:
         # Repeated late messages resume the same client mapping. A missing
         # mapping is an explicit client error, never a fresh conversation.
@@ -2119,8 +2120,26 @@ def _write_status_context(key: str, value: dict) -> None:
             os.unlink(temporary)
 
 
-def _adapter_no_turn(key: str, entry: dict, rows: list, reg: dict,
-                     closing=None) -> str:
+def _status_context_text(key: str) -> str:
+    """Saved status-only rows, as the block that opens the next real message."""
+    rows = _read_status_context(key)["rows"]
+    if not rows:
+        return ""
+    facts = "\n".join(str(r.get("actor") or "someone") + ": "
+                      + str(r.get("event_type") or "status") + " on " + (_row_ref(r) or key)
+                      + " · " + json.dumps(r.get("payload") or {}, ensure_ascii=False)
+                      for r in rows)
+    return "Earlier status context (already received):\n" + facts + "\n\n"
+
+
+def _clear_status_context(key: str, sid: str) -> None:
+    """Only after a runtime took the text: a failed send keeps the rows."""
+    if _read_status_context(key)["rows"]:
+        _write_status_context(key, {"sid": sid, "rows": []})
+
+
+def _no_turn(key: str, entry: dict, rows: list, reg: dict,
+             closing=None) -> str:
     """Accept informational context without launching or replying."""
     if DRY:
         dispatch_counts[key] = 0
@@ -2167,13 +2186,7 @@ def start_adapter_turn(ckey: str, key: str, entry: dict, prompt: str,
     tdir = STATE_DIR / "threads" / ckey
     tdir.mkdir(parents=True, exist_ok=True)
     tdir.chmod(0o700)                       # prompt + journal are same-uid only (#569)
-    context = _read_status_context(ckey)
-    if context["rows"]:
-        facts = "\n".join(str(r.get("actor") or "someone") + ": "
-                          + str(r.get("event_type") or "status") + " on " + (_row_ref(r) or key)
-                          + " · " + json.dumps(r.get("payload") or {}, ensure_ascii=False)
-                          for r in context["rows"])
-        prompt = "Earlier status context (already received):\n" + facts + "\n\n" + prompt
+    prompt = _status_context_text(ckey) + prompt
     stamp = int(time.time() * 1000)
     inp = tdir / f"turn-{stamp}.in.txt"
     inp.write_text(prompt)
@@ -2189,10 +2202,9 @@ def start_adapter_turn(ckey: str, key: str, entry: dict, prompt: str,
                                 stdout=err, stderr=err, start_new_session=True)
     finally:
         err.close()
-    if context["rows"]:
-        # The launched turn's prompt file now owns this context. If launch failed,
-        # the file above remains pending for the next attempt.
-        _write_status_context(ckey, {"sid": entry["sid"], "rows": []})
+    # The launched turn's prompt file now owns this context. If launch failed,
+    # the saved rows remain pending for the next attempt.
+    _clear_status_context(ckey, entry["sid"])
     try:
         with open(tdir / "in.jsonl", "a") as f:
             f.write(json.dumps({"ts": int(time.time()), "chars": len(prompt),
@@ -2278,6 +2290,23 @@ DISPATCH_VERBS = ("wake", "continue", "closing", "resume", "oneshot", "idle", "c
 dispatch_counts: dict = {}   # rows actually delivered per thread this pass (#570)
 
 
+def _native_status_only(key: str, entry: dict, rows: list, alive: bool) -> bool:
+    """A native client's rows that are saved for its next message (#1403).
+
+    Judged on the whole delivery, before it is cut into batches. A running
+    holder still gets a change that ends its thread: the wrap-up is what tells
+    it to exit. With nothing running, a status change starts nothing.
+    """
+    if not STREAM_CMD or not rows or not all(_informational_status(r) for r in rows):
+        return False
+    if entry and entry.get("holder") not in ("stream", "oneshot"):
+        return False                      # _dispatch_batch refuses an unmigrated holder
+    if not alive or entry.get("key") != key:
+        return True                       # a member's close never ends its filer's holder
+    return not (entry.get("state") == "closing" or _thread_done(key)
+                or (_key_parts(key)[0] and close_signal(key, rows)))
+
+
 def dispatch(key: str, rows: list, reg: dict) -> str:
     """Drain bounded stream batches in this pass; no extra event or timer needed.
 
@@ -2287,6 +2316,8 @@ def dispatch(key: str, rows: list, reg: dict) -> str:
     """
     entry = _resolve_entry(key, reg)
     alive = bool(entry and holder_alive(entry))
+    if _native_status_only(key, entry, rows, alive):
+        return _no_turn(key, entry, rows, reg)
     # Batch runtimes and late one-shots retain one turn/launch per dispatch.
     # Their formatter refuses overflow before receipt rather than dropping rows.
     closed = not alive or (entry or {}).get("state") == "closed"
@@ -2322,7 +2353,7 @@ def _dispatch_batch(key: str, rows: list, reg: dict, defer_close: bool = False,
         closing = close_signal(key, rows)
         if closing is None and entry and _thread_done(key):
             closing = ("", _thread_done(key))
-        return _adapter_no_turn(key, entry, rows, reg, closing)
+        return _no_turn(key, entry, rows, reg, closing)
     via = entry["key"] if entry and entry.get("key") != key else None   # held via a binding
     now = int(time.time())
     state = (entry or {}).get("state", "open")
@@ -2460,7 +2491,9 @@ def _dispatch_batch(key: str, rows: list, reg: dict, defer_close: bool = False,
                 entry["contract_v"] = RAIL_VERSION
             # a thread held via a binding is delivered into the holder's own
             # FIFO, under the object's key (the message names the object)
+            text = _status_context_text(via or key) + text
             (deliver_tmux if entry["holder"] == "tmux" else deliver_stream)(via or key, text)
+            _clear_status_context(via or key, entry["sid"])
             if pending_wake:
                 entry["contract_v"] = RAIL_VERSION
                 entry.pop("wake_resumed", None)
@@ -2520,7 +2553,8 @@ def _dispatch_batch(key: str, rows: list, reg: dict, defer_close: bool = False,
                 # dispatch must not invent another conversation or birth a twin.
                 _wait_stream_ready(STATE_DIR / "threads" / key / entry["out"],
                                    entry["pid"], sid)
-                deliver_stream(key, prompt)
+                deliver_stream(key, _status_context_text(key) + prompt)
+                _clear_status_context(key, sid)
                 entry["contract_v"] = RAIL_VERSION
                 entry.pop("wake_resumed", None)
             if closing:
@@ -2624,7 +2658,7 @@ def sweep_done_threads(reg: dict, skip: set = frozenset()) -> list:
         if not why:
             continue
         if entry.get("holder") == "adapter":
-            _adapter_no_turn(key, entry, [], reg, ("", why))
+            _no_turn(key, entry, [], reg, ("", why))
             notes.append(f"{key}: closing (adapter controller recorded {why}, no turn)")
             continue
         try:
