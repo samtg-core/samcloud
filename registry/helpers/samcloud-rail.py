@@ -58,6 +58,7 @@ names — which is how a reply on a ticket a held instance FILED routes back
 into that instance (`_resolve_entry`).
 """
 
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -839,13 +840,25 @@ def _holder_settings() -> list:
     return ["--settings", json.dumps({"hooks": hooks})]
 
 
-def _open_tasks(tid) -> tuple:
+def _waits_for_its_time(t: dict) -> bool:
+    """A scheduled task whose time has not come: the plane fires it then."""
+    try:
+        at = datetime.fromisoformat(str(t.get("scheduled_at") or ""))
+    except ValueError:
+        return False
+    return (at if at.tzinfo else at.replace(tzinfo=timezone.utc)) > datetime.now(timezone.utc)
+
+
+def _open_tasks(tid, due_only: bool = False) -> tuple:
     """This identity's open tasks, read from the plane now: the lines for the
-    ones on thread `tid`, and how many sit on other threads."""
+    ones on thread `tid`, and how many sit on other threads. `due_only` leaves
+    out the ones scheduled for later, which nothing can be done on yet."""
     me = _whoami()
     here, elsewhere = [], 0
     for status in ("in_progress", "todo"):
         for t in _api("GET", f"/tasks?assignee={me}&status={status}&limit=500").get("tasks") or []:
+            if due_only and _waits_for_its_time(t):
+                continue
             if tid and t.get("thread_id") == tid:
                 here.append(f"- task {t.get('id')} · {status.replace('_', ' ')} · {str(t.get('title') or '')[:160]}")
             else:
@@ -896,7 +909,7 @@ def turn_end(sid: str, event: dict) -> str:
     It is told only when all of these hold: the setting is on; this stop is not
     itself the end of a turn this hook continued (`stop_hook_active`); the
     conversation is a resident holder on a thread, not a one-off; the plane lists open tasks of this identity on
-    that thread; and TURN_END_GAP seconds have passed since it was last told.
+    that thread that are not scheduled for later; and TURN_END_GAP seconds have passed since it was last told.
     A failed read lets the holder stop: a check must never hold one open."""
     if not TURN_END or not sid or event.get("stop_hook_active"):
         return ""
@@ -912,7 +925,7 @@ def turn_end(sid: str, event: dict) -> str:
     except (OSError, ValueError):
         pass
     try:
-        _, here, _ = _open_tasks(tid)
+        _, here, _ = _open_tasks(tid, due_only=True)
     except Exception:
         return ""
     if not here:

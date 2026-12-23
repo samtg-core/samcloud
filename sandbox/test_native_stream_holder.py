@@ -527,8 +527,14 @@ class NativeHolder(unittest.TestCase):
             raise OSError("down")
         self.rail._api = broken
         self.assertEqual(self.rail.turn_end("conv-1", {}), "")
-        self.rail._api, self.rail.TURN_END = api, ""
-        rows["in_progress"].append({"id": 7, "title": "current", "thread_id": 41})
+        # A task scheduled for later is not handed over; once its time has come, it is.
+        self.rail._api = api
+        rows["todo"].append({"id": 10, "title": "tomorrow's post", "thread_id": 41,
+                             "scheduled_at": "2999-01-01T10:00:00+00:00", "recurrence": "daily"})
+        self.assertEqual(self.rail.turn_end("conv-1", {}), "")
+        rows["todo"][-1]["scheduled_at"] = "2000-01-01T10:00:00"
+        self.assertIn("- task 10 · todo · tomorrow's post", self.rail.turn_end("conv-1", {}))
+        self.rail.TURN_END = ""
         self.assertEqual(self.rail.turn_end("conv-1", {}), "")
 
 
