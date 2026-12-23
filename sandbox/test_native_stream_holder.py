@@ -486,6 +486,30 @@ class NativeHolder(unittest.TestCase):
         self.assertIn("SEAT WORDS", text)
         self.assertIn("could not be read (OSError)", text)
 
+    def test_config_check_fails_the_window_a_build_gives_an_unknown_model(self):
+        """22 Dec (task 2300): a build that did not know the configured model
+        still answered, with 200k / 32k where the seat expected 1M / 128k."""
+        usage = {"contextWindow": 200000, "maxOutputTokens": 32000, "canonicalModel": "claude-opus-5-6"}
+        rows = dict((n, ok) for n, ok, _ in self.rail.config_check_rows(
+            {"is_error": False, "result": "OK", "modelUsage": {"claude-opus-5-6": usage}},
+            "claude-opus-5-6", 1_000_000, 128_000))
+        self.assertEqual(rows, {"turn": True, "model": True, "window": False, "output": False})
+        usage.update(contextWindow=1000000, maxOutputTokens=128000)
+        good = {"is_error": False, "result": "OK", "modelUsage": {"claude-opus-5-6": usage}}
+        self.assertTrue(all(ok for _, ok, _ in self.rail.config_check_rows(good, "claude-opus-5-6", 1_000_000, 128_000)))
+        # Another model answering in its place is a failure, however large its window.
+        other = {"is_error": False, "result": "OK", "modelUsage": {"claude-sonnet-5-6": dict(usage, canonicalModel="claude-sonnet-5-6")}}
+        rows = self.rail.config_check_rows(other, "claude-opus-5-6", 1_000_000, 128_000)
+        self.assertFalse(dict((n, ok) for n, ok, _ in rows)["model"])
+        self.assertIn("claude-sonnet-5-6", rows[1][2])
+        # The whole command: the turn is the fixture's, the exit code is the verdict.
+        self.rail._config_check_run = lambda exe, model: good
+        self.rail.claude_exe = lambda: "/bin/echo"
+        with patch("builtins.print") as out:
+            self.assertEqual(self.rail.config_check(["--model", "claude-opus-5-6"]), 0)
+            self.assertEqual(self.rail.config_check(["--model", "claude-opus-5-6", "--min-window", "2000000"]), 1)
+        self.assertIn("FAILED", out.call_args_list[-1].args[0])
+
 
 if __name__ == "__main__":
     result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(NativeHolder))
