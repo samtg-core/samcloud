@@ -863,6 +863,74 @@ def after_compact_hook() -> None:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))
 
 
+def _config_check_run(exe: str, model: str) -> dict:
+    """One short turn with what a holder is launched with: the seat's pinned
+    Claude, its minted login, its working directory, and `model`. Returns the
+    harness's own JSON result, or {"is_error": True, "result": <why>}."""
+    env = _holder_env(str(uuid.uuid4()))
+    minted = _mint_oauth()
+    if minted:
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = minted
+    try:
+        r = subprocess.run([exe, "-p", "--output-format", "json", "--model", model,
+                            "Reply with the single word OK."],
+                           env=env, cwd=HOLDER_CWD, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=300)
+        return json.loads(r.stdout)
+    except subprocess.TimeoutExpired:
+        return {"is_error": True, "result": "no answer in 300 s"}
+    except (OSError, ValueError) as e:
+        return {"is_error": True, "result": f"{type(e).__name__}: {str(e)[:200]}"}
+
+
+def config_check_rows(result: dict, model: str, min_window: int, min_output: int) -> list:
+    """(name, passed, what was read) for each thing a model or build change can
+    break. Read from `modelUsage`, which is what the harness will really use:
+    on 22 Dec a build that did not know the configured model still answered,
+    with a 200k window where the seat expected a million (task 2300)."""
+    usage = result.get("modelUsage") or {}
+    mine = usage.get(model) or next((u for u in usage.values() if u.get("canonicalModel") == model), None)
+    rows = [("turn", not result.get("is_error") and bool(result.get("result")),
+             str(result.get("result") or result.get("terminal_reason") or "no result")[:160])]
+    rows.append(("model", mine is not None,
+                 f"answered as {model}" if mine else f"{model} did not answer; used: {', '.join(usage) or 'nothing'}"))
+    for name, key, floor in (("window", "contextWindow", min_window), ("output", "maxOutputTokens", min_output)):
+        got = int((mine or {}).get(key) or 0)
+        rows.append((name, got >= floor, f"{got:,} (needs {floor:,})"))
+    return rows
+
+
+def config_check(argv: list) -> int:
+    """`config-check [--model ID] [--claude PATH] [--min-window N] [--min-output N] [--json]`
+
+    Run it before a model, build or context change reaches a seat's holders:
+    with no arguments it checks what this seat is configured to launch."""
+    import argparse
+    ap = argparse.ArgumentParser(prog="samcloud-rail config-check")
+    ap.add_argument("--model", default=MODEL)
+    ap.add_argument("--claude", default="")
+    ap.add_argument("--min-window", type=int, default=1_000_000)
+    ap.add_argument("--min-output", type=int, default=128_000)
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    exe = a.claude or claude_exe()
+    try:
+        build = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        build = f"not runnable ({type(e).__name__})"
+    rows = config_check_rows(_config_check_run(exe, a.model), a.model, a.min_window, a.min_output)
+    ok = all(passed for _, passed, _ in rows)
+    if a.json:
+        print(json.dumps({"ok": ok, "model": a.model, "claude": exe, "build": build,
+                          "checks": [{"name": n, "ok": p, "read": d} for n, p, d in rows]}))
+    else:
+        print(f"{a.model} on {build} ({exe})")
+        for n, p, d in rows:
+            print(f"  {'PASS' if p else 'FAIL'}  {n:<7} {d}")
+        print("config-check: " + ("ok" if ok else "FAILED, do not roll this out"))
+    return 0 if ok else 1
+
+
 def _stream_command(sid: str, resume: bool, *, oneshot=False) -> list:
     mode = ["--resume" if resume else "--session-id", sid]
     if STREAM_CMD:
@@ -2970,5 +3038,7 @@ def main() -> None:
 if __name__ == "__main__":
     if sys.argv[1:2] == ["after-compact"]:
         after_compact_hook()
+    elif sys.argv[1:2] == ["config-check"]:
+        sys.exit(config_check(sys.argv[2:]))
     else:
         main()
