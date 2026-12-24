@@ -10594,6 +10594,10 @@ def verify_token_endpoint(scope: str = None, auth: AuthContext = Depends(get_aut
         if not has_scope and scope.startswith("device:"):
             device_id = scope.split(":", 1)[1]
             has_scope = auth.can_manage_device(device_id)
+        # A service's or device's groups are rows, not scopes on its token: ask
+        # the same question the `groups` in this reply answers (#1388).
+        if not has_scope and scope.startswith("group:"):
+            has_scope = groupscope.can_read(auth, scope.split(":", 1)[1])
         # Check direct scope match
         if not has_scope:
             for s in auth.scopes:

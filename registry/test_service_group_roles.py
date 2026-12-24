@@ -96,3 +96,18 @@ def test_the_migration_seeds_viewers_once(client, tmp_db):
     db._migrate(conn)                                        # a restart does not put it back
     assert conn.execute("SELECT COUNT(*) FROM group_services").fetchone()[0] == 0
     conn.commit(); conn.close()
+
+
+def test_the_scope_check_agrees_with_the_groups_it_reports(client):
+    """#1388: a service that asks `verify?scope=group:<g>` about its caller refused a service token
+    whose `group_services` row was in that same reply."""
+    _, _, svc = _setup(client)
+    assert client.post('/api/v1/groups', json={'id': 'side', 'name': 'side'}).status_code == 200
+    r = svc.get('/api/v1/auth/verify?scope=group:work')
+    assert r.status_code == 200 and r.json()['groups'] == {'work': 'viewer'}, r.text
+    assert 'group:work' not in r.json()['scopes']                                # the brokers read these: unchanged
+    assert svc.get('/api/v1/auth/verify?scope=group:side').status_code == 403    # a group it is not in
+    assert svc.get('/api/v1/auth/verify?scope=group:nope').status_code == 403
+    assert svc.get('/api/v1/auth/verify?scope=device:box').status_code == 403    # a role in a group is not its devices
+    assert client.delete('/api/v1/groups/work/services/box/render').status_code == 200
+    assert svc.get('/api/v1/auth/verify?scope=group:work').status_code == 403    # and it ends with the row
