@@ -549,7 +549,7 @@ CHK_LEASES = {"chk/good": ["chk/good"] * 25, "chk/open": ["user:9", "chk/open"],
               **{f"chk/{n}": [f"chk/{n}"] for n in ("forbid", "nodocs", "docs404", "redirdocs", "delfail", "badpoll",
                                                     "intjob", "pollpath", "hang", "hang2", "hang3", "drip", "notroute",
                                                     "slowhead", "del404")},
-              "chk/cut": ["chk/cut"] + ["user:82"] * 3, "chk/lane": ["chk/lane"], "chk/lanebare": ["user:75"], "chk/qonly": [("chk/qonly", "queued"), ("chk/qonly", "active")]}
+              "chk/cut": ["chk/cut"] + ["user:82"] * 3, "chk/lane": ["chk/lane"], "chk/lanebare": ["user:75"], "chk/lan": ["chk/lan"], "chk/lanbare": ["chk/lanbare"], "chk/lanroute": ["chk/lanroute"], "chk/qonly": [("chk/qonly", "queued"), ("chk/qonly", "active")]}
 
 
 def check_entries():
@@ -590,6 +590,9 @@ def check_entries():
             row("chk/ptr404", capabilities=["pointer"]),
             row("chk/lane", capabilities=["compute-job", "runner-lane", "unity-editor"], external_url=None),
             row("chk/lanebare", capabilities=["compute-job", "runner-lane"], external_url=None, docs_endpoint=None),
+            row("chk/lan", capabilities=["compute-sync", "lan-only", "splat-render"], external_url=None),
+            row("chk/lanbare", capabilities=["compute-sync", "lan-only"], external_url=None, docs_endpoint=None),
+            row("chk/lanroute", capabilities=["compute-sync", "lan-only", "splat-render"]),
             {"id": None, "description": "an entry with no id"},
             {"id": "chk/oddtypes", "description": 5, "external_url": 7, "capabilities": "compute-job",
              "docs_endpoint": ["x"], "version": 3, "health_age_s": "x"}]
@@ -1446,6 +1449,20 @@ def main():
           and ln.get("auth", ("",))[0] == "PASS" and "not applicable" in ln["auth"][1] and ln.get("own id", ("",))[0] == "PASS"
           and "submit" not in ln and "grant" not in ln and "chk/lane  (4/4)" in r.stdout
           and not S.checks[before_c:], (r.stdout, S.checks[before_c:]))
+    r = run(["check", "chk/lan"], tmp)
+    ln = lines_of(r, "chk/lan")
+    check("check: a lan-only service with a guide passes its address and auth is not probed (#1455)",
+          ln.get("address", ("",))[0] == "PASS" and "home network only" in ln["address"][1]
+          and ln.get("auth", ("",))[0] == "?" and r.returncode == 0, r.stdout)
+    r = run(["check", "chk/lanbare"], tmp)
+    ln = lines_of(r, "chk/lanbare")
+    check("check: a lan-only service with no guide fails its address",
+          ln.get("address", ("",))[0] == "FAIL" and "no guide" in ln["address"][1] and r.returncode == 1, r.stdout)
+    r = run(["check", "chk/lanroute"], tmp)
+    ln = lines_of(r, "chk/lanroute")
+    check("check: lan-only beside an external_url changes nothing: the address is checked as any other",
+          "home network only" not in ln.get("address", ("", ""))[1] and "auth" in ln, r.stdout)
+
     r = run(["check", "chk/lanebare"], tmp)
     lb = lines_of(r, "chk/lanebare")
     check("check: a runner lane with no guide fails its address, and leasing as a user fails own id",
