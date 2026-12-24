@@ -601,6 +601,39 @@ def require_owner_or_admin(resource_id: str, auth: AuthContext = Depends(get_aut
 
 # --- Lifespan ---
 
+def _sshd_reachable(sshd_host: str) -> bool:
+    """One readiness probe of the sshd container. Blocking: call it in a thread."""
+    try:
+        socket.gethostbyname(sshd_host)
+        # Same container forward.py talks to, so it verifies against the same
+        # anchor — the sshd-keys volume (#822).
+        probe = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
+             *forward.probe_hostkey_args(),
+             "-o", "IdentitiesOnly=yes",
+             "-i", os.environ.get("FORWARD_SSH_KEY", "/data/keys/gateway"),
+             f"{os.environ.get('FORWARD_SSH_USER', 'samcloud')}@{sshd_host}",
+             "true"],
+            capture_output=True, timeout=5,
+        )
+        return probe.returncode == 0
+    except (socket.gaierror, subprocess.TimeoutExpired):
+        return False
+
+
+def _reconcile_forwards_pass() -> dict | None:
+    """One forward-reconcile pass; None when no service has a forward. Blocking."""
+    rows = db.query("""
+        SELECT s.id AS service_id, s.port AS service_port, s.slice_port,
+               d.tunnel_port, d.outbound_ssh_user AS device_ssh_user
+        FROM services s
+        JOIN devices d ON d.id = s.device_id
+        WHERE s.slice_port IS NOT NULL
+          AND d.tunnel_port IS NOT NULL
+    """)
+    return forward.reconcile_all(rows) if rows else None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init_db()
@@ -648,31 +681,16 @@ async def lifespan(app: FastAPI):
         sshd_host = os.environ.get("FORWARD_SSH_HOST", "localhost")
         # Wait up to 5 minutes for sshd to become reachable.
         for _ in range(150):
-            try:
-                socket.gethostbyname(sshd_host)
-                # Readiness probe for the same container forward.py talks to, so it
-                # verifies against the same anchor — the sshd-keys volume (#822).
-                probe = subprocess.run(
-                    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
-                     *forward.probe_hostkey_args(),
-                     "-o", "IdentitiesOnly=yes",
-                     "-i", os.environ.get("FORWARD_SSH_KEY", "/data/keys/gateway"),
-                     f"{os.environ.get('FORWARD_SSH_USER', 'samcloud')}@{sshd_host}",
-                     "true"],
-                    capture_output=True, timeout=5,
-                )
-                if probe.returncode == 0:
-                    break
-            except (socket.gaierror, subprocess.TimeoutExpired):
-                pass
+            if await asyncio.to_thread(_sshd_reachable, sshd_host):
+                break
             await asyncio.sleep(2)
         else:
             print("[registry] sshd never became reachable; skipping forward reconcile")
             return
 
-        # Periodic reconcile loop. reconcile_all() skips forwards already
-        # listening, so steady state is cheap (down-tunnel services fail fast
-        # with connection-refused, not a timeout). Stay quiet unless the
+        # Periodic reconcile loop. The pass runs ssh and sleeps, so it goes to a
+        # worker thread: on the event loop it stopped every request until it
+        # finished, about 10 s of each 128 with 29 forwards (#605). Quiet unless the
         # started/failed set changes, so a permanently-offline edge doesn't
         # spam the log every cycle.
         interval = int(os.environ.get("FORWARD_RECONCILE_INTERVAL", "120"))
@@ -680,16 +698,8 @@ async def lifespan(app: FastAPI):
         first = True
         while True:
             try:
-                rows = db.query("""
-                    SELECT s.id AS service_id, s.port AS service_port, s.slice_port,
-                           d.tunnel_port, d.outbound_ssh_user AS device_ssh_user
-                    FROM services s
-                    JOIN devices d ON d.id = s.device_id
-                    WHERE s.slice_port IS NOT NULL
-                      AND d.tunnel_port IS NOT NULL
-                """)
-                if rows:
-                    summary = forward.reconcile_all([dict(r) for r in rows])
+                summary = await asyncio.to_thread(_reconcile_forwards_pass)
+                if summary:
                     sig = (
                         tuple(sorted(x["service_id"] for x in summary["started"])),
                         tuple(sorted(x["service_id"] for x in summary["failed"])),
