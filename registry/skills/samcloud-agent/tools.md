@@ -421,6 +421,8 @@ If a service has a working route but its discovery entry lacks an address, find 
 
 A lane that takes work from CI runners rather than calls (unity-service: a workflow's `runs-on` lands on its runners) declares **`runner-lane`** beside its compute kind. Its address is the runner labels its guide names, so it owes the guide but no https address; the bearer line doesn't apply; no `sc-job` shape or grant, since results come back in the caller's workflow. It still leases and releases as its own service id.
 
+A service that is on the home network on purpose (a renderer for the living-room projector, a receiver on a TV) declares **`lan-only`** beside its kind and gives no `external_url`. Its guide, a plane doc, names the LAN address. `sc-job check` then passes the address line on the guide and doesn't probe auth, so a deliberate LAN service reads differently from one that forgot its route.
+
 **Except `pointer`, every kind also owes these:**
 - an https address;
 - every call checks the bearer: no bearer gets `401`;
