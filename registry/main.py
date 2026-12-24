@@ -9867,7 +9867,7 @@ def api_index():
                 "view_update": {"method": "PATCH", "path": "/api/v1/views/{view_id}", "auth": "self"},
                 "view_delete": {"method": "DELETE", "path": "/api/v1/views/{view_id}", "auth": "self"},
                 "view_results": {"method": "GET", "path": "/api/v1/views/{view_id}/results", "auth": "self", "description": "Run a view; scope always applies, grouping honours limit_per_group"},
-                "list": {"method": "GET", "path": "/api/v1/users", "auth": "any", "description": "Admin: everyone; anyone else: self. A group's roster is GET /groups/{id}"},
+                "list": {"method": "GET", "path": "/api/v1/users", "auth": "any", "description": "Admin: everyone; anyone else: self. A group's roster is GET /groups/{id}. A user whose every group is archived (#1182) is left out unless ?include_archived=true; GET /users/{id} still answers"},
                 "read": {"method": "GET", "path": "/api/v1/users/{id}", "auth": "any", "description": "Self or admin: the row; a fellow member of any of your groups: name, role, shared groups; otherwise 404"},
                 "regenerate_token": {"method": "POST", "path": "/api/v1/users/{id}/regenerate-token", "auth": "admin", "description": "Replace an identity's token; the old one stops working"},
             },
@@ -10741,10 +10741,51 @@ def admin_init(req: AdminInit):
 
 # --- User Management ---
 
+def _archived_only_user_ids(users: list) -> set:
+    """The users whose every group is archived (#1182): at least one group, none
+    of them live, and nothing else that keeps the identity in use. The groups
+    are the union `_effective_user_scopes` applies: membership rows and
+    `group:<g>` in the stored scopes. An admin, a user with no group at all, a
+    user holding any other scope (`device:<id>`, `*`, …), a device's owner and a
+    service's creator are never in the set."""
+    archived = {r["id"] for r in db.query("SELECT id FROM groups WHERE archived_at IS NOT NULL")}
+    if not archived:
+        return set()
+    member = {}
+    for r in db.query("SELECT user_id, group_id FROM group_members"):
+        member.setdefault(r["user_id"], set()).add(r["group_id"])
+    holders = {r["owner_id"] for r in db.query("SELECT DISTINCT owner_id FROM devices WHERE owner_id IS NOT NULL")}
+    creators = {r["created_by"] for r in db.query("SELECT DISTINCT created_by FROM services WHERE created_by IS NOT NULL")}
+    out = set()
+    for u in users:
+        if u.get("role") == "admin" or u["id"] in holders or f"user:{u['id']}" in creators:
+            continue
+        try:
+            scopes = json.loads(u.get("scopes") or "[]")
+        except (TypeError, ValueError):
+            scopes = []
+        if isinstance(scopes, dict):
+            scopes = list(scopes.keys())
+        if not isinstance(scopes, list):
+            continue                          # an unreadable scope store: leave the user listed
+        groups = set(member.get(u["id"], ()))
+        other = False
+        for sc in scopes:
+            if isinstance(sc, str) and sc.startswith("group:"):
+                groups.add(sc.split(":", 1)[1])
+            else:
+                other = True
+        if not other and groups and groups <= archived:
+            out.add(u["id"])
+    return out
+
+
 @app.get("/api/v1/users")
-def list_users(auth: AuthContext = Depends(get_auth)):
+def list_users(include_archived: bool = False, auth: AuthContext = Depends(get_auth)):
     """List users. Admin sees all; non-admin sees only self (the roster of a
-    group is `GET /groups/{id}`). A bearer is required — scope v1 train 0."""
+    group is `GET /groups/{id}`). A bearer is required — scope v1 train 0.
+    A user whose every group is archived (#1182) is left out of the admin's
+    list unless ?include_archived=true; the caller's own row always answers."""
     users = db.query("SELECT id, username, role, scopes, created_at, updated_at, last_seen FROM users ORDER BY id")
     if not auth.is_admin():
         # Non-admin: filter to self only
@@ -10753,6 +10794,10 @@ def list_users(auth: AuthContext = Depends(get_auth)):
             users = [u for u in users if u["id"] == self_id]
         else:
             users = []
+    elif not include_archived:
+        hidden = _archived_only_user_ids(users)
+        hidden.discard(groupscope._user_id(auth.owner_id))
+        users = [u for u in users if u["id"] not in hidden]
     return users
 
 
