@@ -5915,6 +5915,45 @@ def get_task(task_id: int, auth: AuthContext = Depends(get_auth)):
     return _row_tags(task)
 
 
+def _edit_comment(table: str, parent_col: str, parent_id: int, comment_id: int, body: str,
+                  auth: AuthContext, kind: str) -> dict:
+    """Replace one comment's body: its author or an admin. The old text is not kept;
+    the audit log records who changed it and a hash of what was there. Nothing is
+    delivered again, so a notification already sent still carries the old words."""
+    row = db.query_one(f"SELECT * FROM {table} WHERE id = ? AND {parent_col} = ?", (comment_id, parent_id))
+    if not row:
+        raise HTTPException(404, "Comment not found")
+    if not (auth.is_admin() or row["author"] == auth.identity()):
+        raise HTTPException(403, "Only the comment's author or an admin can change it")
+    if not body.strip():
+        raise HTTPException(400, "empty comment body")
+    db.execute(f"UPDATE {table} SET body = ? WHERE id = ?", (body, comment_id))
+    db.audit(auth.identity(), "comment.edited", f"{kind}:{parent_id}",
+             {"comment_id": comment_id, "author": row["author"],
+              "old_sha256": hashlib.sha256((row["body"] or "").encode()).hexdigest(),
+              "old_chars": len(row["body"] or ""), "new_chars": len(body)})
+    return {"status": "updated", "comment_id": comment_id, kind + "_id": parent_id}
+
+
+@app.patch("/api/v1/tasks/{task_id}/comments/{comment_id}")
+def edit_task_comment(task_id: int, comment_id: int, req: TaskCommentCreate,
+                      auth: AuthContext = Depends(get_auth)):
+    """Change a task comment's body: its author or an admin (to take back something
+    written in the wrong place). The caller must be able to read the task."""
+    _load_task_and_project(task_id, auth)
+    return _edit_comment("task_comments", "task_id", task_id, comment_id, req.body, auth, "task")
+
+
+@app.patch("/api/v1/tickets/{ticket_id}/comments/{comment_id}")
+def edit_ticket_comment(ticket_id: int, comment_id: int, req: TaskCommentCreate,
+                        auth: AuthContext = Depends(get_auth)):
+    """Change a ticket comment's body: its author or an admin. The caller must be able to see the ticket."""
+    ticket = db.query_one("SELECT * FROM tickets WHERE id = ?", (ticket_id,))
+    if not ticket or not _can_see_ticket(auth, ticket):
+        raise HTTPException(404, "Ticket not found")
+    return _edit_comment("ticket_comments", "ticket_id", ticket_id, comment_id, req.body, auth, "ticket")
+
+
 @app.post("/api/v1/tasks/{task_id}/comments")
 def add_task_comment(task_id: int, req: TaskCommentCreate,
                      auth: AuthContext = Depends(get_auth),
@@ -9825,6 +9864,7 @@ def api_index():
                 "delete": {"method": "DELETE", "path": "/api/v1/tasks/{id}", "auth": "creator/owner"},
                 "delegate": {"method": "POST", "path": "/api/v1/tasks/{id}/delegate", "auth": "any", "description": "Hand to an agent: files a linked ticket, task becomes your blocked waiting-handle. Explicit, never automatic"},
                 "subscribe": {"method": "POST", "path": "/api/v1/projects/{slug|id}/subscribe", "auth": "any", "description": "Opt into a project's task events: task.created/updated/delegated/commented land in your inbox. DELETE to stop. Quiet-by-default preserved for everyone else"},
+                "edit_comment": {"method": "PATCH", "path": "/api/v1/tasks/{id}/comments/{comment_id}", "auth": "any", "description": "Replace a comment's body {body}: its author or an admin. Also PATCH /api/v1/tickets/{id}/comments/{comment_id}. The old text is not kept; the audit log records who and a hash. Nothing is delivered again"},
                 "comment": {"method": "POST", "path": "/api/v1/tasks/{id}/comments", "auth": "any", "description": "Comment on a task without subscribing. Stores X-Session-Id fingerprint and home_thread_id; notifies assignee, creator, named recipients and project watchers, excluding writer conversation, with targeted existing sibling delivery"},
             },
             "wake_rail": {

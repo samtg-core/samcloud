@@ -634,6 +634,39 @@ class TestTickets:
         assert r.status_code == 200
         assert r.json()["comment_id"] > 0
 
+    def test_a_comment_can_be_changed_by_its_author_or_an_admin_only(self, client, tmp_db):
+        """Ticket 1415 (24 Dec): a sentence written on the wrong object could not be
+        taken back by anyone. The author or an admin can replace the body; the audit
+        log says who and keeps a hash, not the words."""
+        _create_group(client, "edit-group", "Edit Group")
+        slug = client.post("/api/v1/projects", json={"name": "edit proj", "group_scope": "edit-group"}).json()["slug"]
+        task = client.post(f"/api/v1/projects/{slug}/tasks", json={"title": "t"}).json()["id"]
+        ticket = client.post("/api/v1/tickets", json={"summary": "edit me", "group_scope": "edit-group"}).json()["ticket_id"]
+        app = _get_app()
+        with TestClient(app) as raw:
+            tok_a, _ = _invite_and_activate(client, raw, "edit-writer", ["group:edit-group"])
+            tok_b, _ = _invite_and_activate(client, raw, "edit-other", ["group:edit-group"])
+            writer, other = AuthedClient(raw, tok_a), AuthedClient(raw, tok_b)
+            for base in (f"/api/v1/tasks/{task}", f"/api/v1/tickets/{ticket}"):
+                cid = writer.post(f"{base}/comments", json={"body": "Keep this. Not this part."}).json()["comment_id"]
+                assert other.patch(f"{base}/comments/{cid}", json={"body": "x"}).status_code == 403
+                assert writer.patch(f"{base}/comments/{cid}", json={"body": "  "}).status_code == 400
+                assert writer.patch(f"{base}/comments/{cid + 999}", json={"body": "x"}).status_code == 404
+                r = writer.patch(f"{base}/comments/{cid}", json={"body": "Keep this."})
+                assert r.status_code == 200, r.text
+                got = [c for c in client.get(base).json()["comments"] if c["id"] == cid][0]
+                assert got["body"] == "Keep this." and got["author"] == "edit-writer"
+                assert client.patch(f"{base}/comments/{cid}", json={"body": "Admin took it out."}).status_code == 200
+                assert [c for c in client.get(base).json()["comments"] if c["id"] == cid][0]["body"] == "Admin took it out."
+            # a comment id is only found under the object it belongs to
+            other_task = client.post(f"/api/v1/projects/{slug}/tasks", json={"title": "t2"}).json()["id"]
+            mine = client.post(f"/api/v1/tasks/{task}/comments", json={"body": "on the first task"}).json()["comment_id"]
+            assert client.patch(f"/api/v1/tasks/{other_task}/comments/{mine}", json={"body": "x"}).status_code == 404
+        log = client.get("/api/v1/audit?limit=50&action=comment.edited").json()
+        rows = log if isinstance(log, list) else (log.get("entries") or log.get("audit") or log.get("rows"))
+        assert len(rows) == 4
+        assert "Not this part" not in json.dumps(rows) and "old_sha256" in json.dumps(rows)
+
     def test_add_comment_appears_in_get(self, client):
         create = client.post("/api/v1/tickets", json={
             "summary": "With comments",
