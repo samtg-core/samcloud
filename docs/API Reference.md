@@ -150,7 +150,7 @@ Some actions: `device.register`, `device.activated`, `device.deleted`, `service.
 | POST | `/api/v1/init` | none | First-run admin setup `{username, password}`; works only while there are no users. Returns an admin token |
 | POST | `/api/v1/auth/login` | none | `{username, password}` → `{username, role, scopes, token, expires_in}`. Each login gets its own token, valid a week; long-lived tokens are untouched |
 | POST | `/api/v1/auth/logout` | that login's token | End this login. A long-lived token is not revoked here (`404`); use `regenerate-token` |
-| GET | `/api/v1/auth/verify` | any | Who the token is: `owner_id`, `username`, token type, scopes, groups with roles, `default_group`, and the operator's time. `?scope=` checks one scope |
+| GET | `/api/v1/auth/verify` | any | Who the token is: `owner_id`, `username`, token type, scopes, groups with roles, `default_group`, and the operator's time. `?scope=` checks one scope (403 without it); `group:<id>` passes for any role in that group |
 
 ## Users
 
