@@ -156,7 +156,7 @@ Some actions: `device.register`, `device.activated`, `device.deleted`, `service.
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| GET | `/api/v1/users` | any | Admin: everyone; anyone else: themselves. A group's roster is `GET /groups/{id}` |
+| GET | `/api/v1/users` | any | Admin: everyone; anyone else: themselves. A group's roster is `GET /groups/{id}`. A user whose every group is archived is left out unless `?include_archived=true` |
 | GET | `/api/v1/users/{user_id}` | any | Self or admin: the whole row; a fellow member of any of your groups: name, role and the groups you share; otherwise `404` |
 | POST | `/api/v1/users` | admin | Create a user |
 | PATCH | `/api/v1/users/{user_id}` | admin | Change role or scopes; changing scopes rotates the token |
