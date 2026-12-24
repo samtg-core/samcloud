@@ -197,7 +197,7 @@ Delivered and read are different facts with different owners. A delivered row is
 
 ## Database Schema
 
-SQLite in WAL mode, with foreign keys enforced. `registry/schema.sql` is the full definition. Core inventory:
+SQLite in WAL mode, with foreign keys enforced. `registry/schema.sql` is the full definition. `db.query` keeps one read connection per worker thread; each write opens its own transaction. Core inventory:
 
 | Table | Purpose | Key Columns | Page |
 |-------|---------|-------------|------|

@@ -7498,6 +7498,17 @@ def _notification_row(r: dict) -> dict:
     return out
 
 
+def _json_response(content) -> Response:
+    """Encode a large body here, in the endpoint's worker thread (#605).
+
+    FastAPI encodes a returned dict on the event loop. An inbox page can pass
+    2 MB, and every other request waits while it is encoded. Only for content
+    that is already plain JSON types, which database rows are.
+    """
+    return Response(json.dumps(content, ensure_ascii=False, separators=(",", ":")),
+                    media_type="application/json")
+
+
 def _delivery_rows(rows: list, me: str, conversation: Optional[str] = None) -> list:
     """Read-time delivery context shared by polling, rail and channel consumers.
 
@@ -8024,10 +8035,11 @@ def list_notifications(request: Request,
         rows = db.query(f"SELECT * FROM notifications n WHERE {where} {tid_clause}"
                         "ORDER BY n.id DESC LIMIT ?",
                         (me,) + tid_params + (max(1, min(limit, 200)),))
-    return {"notifications": _annotate_claims(_delivery_rows(rows, me, for_conversation), me),
-            "hint": ("Reply on a ticket: POST /api/v1/tickets/{ticket_id}/comments "
-                     "(or sc-say). Ack is optional bookkeeping: POST "
-                     "/api/v1/notifications/ack {\"ids\": [...]}.")}
+    return _json_response({
+        "notifications": _annotate_claims(_delivery_rows(rows, me, for_conversation), me),
+        "hint": ("Reply on a ticket: POST /api/v1/tickets/{ticket_id}/comments "
+                 "(or sc-say). Ack is optional bookkeeping: POST "
+                 "/api/v1/notifications/ack {\"ids\": [...]}.")})
 
 
 @app.post("/api/v1/notifications/ack")
@@ -9595,10 +9607,10 @@ def list_threads(all: bool = False, thread: Optional[str] = None,
     if all:
         rows = db.query("SELECT * FROM threads WHERE 1 = 1" + st_clause
                         + " ORDER BY updated_at DESC", st_params)
-        return {"scope": "fleet", "threads": [_thread_row_public(r, None) for r in rows]}
+        return _json_response({"scope": "fleet", "threads": [_thread_row_public(r, None) for r in rows]})
     rows = db.query("SELECT * FROM threads WHERE identity = ?" + st_clause
                     + " ORDER BY updated_at DESC", (me,) + st_params)
-    return {"scope": "self", "threads": [_thread_row_public(r, me) for r in rows]}
+    return _json_response({"scope": "self", "threads": [_thread_row_public(r, me) for r in rows]})
 
 
 @app.patch("/api/v1/wake/threads/{thread_id}")
