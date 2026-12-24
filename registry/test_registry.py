@@ -7682,6 +7682,38 @@ class TestFileScope(_Uploads):
             assert moved.json()["group_scope"] == "late-group"
             assert reader.get(f"/api/v1/files/{fid}").status_code == 200
 
+    def test_the_list_pages_and_the_totals_add_up(self, client, tmp_db):
+        """`GET /files` returned its newest 200 and ignored `offset`, so nobody
+        could total the files plane or reach an older file by listing. The page
+        counts rows the caller can see, and /files/stats totals them."""
+        bodies = [b"a" * 10, b"b" * 20, b"c" * 30, b"a" * 10]      # the last is a second name for the first blob
+        ids = [self._upload(client, body=b, name=f"f{i}.pdf").json()["id"] for i, b in enumerate(bodies)]
+        first = client.get("/api/v1/files?limit=3").json()
+        assert first["total"] == 4 and first["next_offset"] == 3 and len(first["files"]) == 3
+        rest = client.get("/api/v1/files?limit=3&offset=3").json()
+        assert rest["next_offset"] is None and len(rest["files"]) == 1
+        assert sorted(f["id"] for f in first["files"] + rest["files"]) == sorted(ids)
+        assert len(client.get("/api/v1/files").json()["files"]) == 4, "the default page changed"
+
+        st = client.get("/api/v1/files/stats")
+        assert st.status_code == 200, st.text       # not swallowed by /files/{file_id}
+        st = st.json()
+        assert (st["files"], st["bytes"], st["blobs"], st["stored_bytes"]) == (4, 70, 3, 60)
+        assert sum(o["bytes"] for o in st["by_owner"]) == 70
+        assert isinstance(st["volume_free_bytes"], int)
+
+        _create_group(client, "stats-group", "Stats Group")
+        app = _get_app()
+        with TestClient(app) as raw:
+            token, _uid = _invite_and_activate(client, raw, "stats-reader", ["group:stats-group"])
+            reader = AuthedClient(raw, token)
+            seen = reader.get("/api/v1/files/stats").json()
+            assert seen["files"] == 0 and "volume_free_bytes" not in seen
+            assert reader.get("/api/v1/files").json()["total"] == 0
+            assert client.patch(f"/api/v1/files/{ids[1]}", json={"group_scope": "stats-group"}).status_code == 200
+            seen = reader.get("/api/v1/files/stats").json()
+            assert (seen["files"], seen["bytes"]) == (1, 20)
+
     def test_rescoping_refuses_anything_but_the_group(self, client):
         """The name, type and sha are what was uploaded. A file needing a
         different body is a different file."""

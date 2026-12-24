@@ -9797,7 +9797,8 @@ def api_index():
             },
             "files": {
                 "upload": {"method": "POST", "path": "/api/v1/files", "auth": "any", "description": "Multipart upload (file, group_scope). Any other field, or a query parameter, is refused with 422. Owner is bearer-derived. The answer carries url and markdown, a ready embed to paste into a ticket, task or doc. A service sends grant= (no group_scope) with its own token to upload for the caller who minted it: the grant's group, owner the caller, uploaded_by the service"},
-                "list": {"method": "GET", "path": "/api/v1/files", "auth": "any", "description": "Files you can see, newest first (?kind=image ?q=name ?mine=true); each with url and markdown"},
+                "list": {"method": "GET", "path": "/api/v1/files", "auth": "any", "description": "Files you can see, newest first (?kind=image ?q=name ?mine=true ?limit=200 ?offset=0); each with url and markdown. Answers total and next_offset (null on the last page)"},
+                "stats": {"method": "GET", "path": "/api/v1/files/stats", "auth": "any", "description": "Totals over the files you can see (same filters): files, bytes, stored_bytes (one blob per distinct sha256), by_owner. An admin also gets volume_free_bytes"},
                 "get": {"method": "GET", "path": "/api/v1/files/{id}", "auth": "any"},
                 "raw": {"method": "GET", "path": "/api/v1/files/{id}/raw", "auth": "any", "description": "The bytes, with their declared type"},
                 "update": {"method": "PATCH", "path": "/api/v1/files/{id}", "auth": "owner", "description": "Re-scope a file (group_scope)"},
@@ -14244,10 +14245,7 @@ async def upload_file(request: Request, file: UploadFile = File(...), group_scop
     return _file_view(row)
 
 
-@app.get("/api/v1/files")
-def list_files(kind: str = None, q: str = None, mine: bool = False,
-               auth: AuthContext = Depends(get_auth)):
-    """List files visible to the caller. ?kind=image filters by content-type prefix."""
+def _files_where(kind, q, mine, auth):
     clauses, params = [], []
     if kind:
         clauses.append("content_type LIKE ?"); params.append(f"{kind}%")
@@ -14255,10 +14253,49 @@ def list_files(kind: str = None, q: str = None, mine: bool = False,
         clauses.append("name LIKE ?"); params.append(f"%{q}%")
     if mine:
         clauses.append("owner = ?"); params.append(auth.identity())
-    where = " WHERE " + " AND ".join(clauses) if clauses else ""
-    rows = db.query(f"SELECT * FROM files{where} ORDER BY created_at DESC LIMIT 200",
-                    tuple(params))
-    return {"files": [_file_view(f) for f in rows if _can_see_file(auth, f)]}
+    return (" WHERE " + " AND ".join(clauses) if clauses else ""), tuple(params)
+
+
+@app.get("/api/v1/files")
+def list_files(kind: str = None, q: str = None, mine: bool = False,
+               limit: int = 200, offset: int = 0,
+               auth: AuthContext = Depends(get_auth)):
+    """List files visible to the caller, newest first. ?kind=image filters by
+    content-type prefix. `limit` (1-500, default 200) and `offset` page through
+    them: `offset` counts rows the caller can see, and `next_offset` is null on
+    the last page. `total` is how many the caller can see with these filters."""
+    limit, offset = max(1, min(int(limit), 500)), max(0, int(offset))
+    where, params = _files_where(kind, q, mine, auth)
+    rows = db.query(f"SELECT * FROM files{where} ORDER BY created_at DESC, id DESC", params)
+    seen = [f for f in rows if _can_see_file(auth, f)]
+    page = seen[offset:offset + limit]
+    return {"files": [_file_view(f) for f in page], "total": len(seen), "offset": offset, "limit": limit,
+            "next_offset": offset + limit if offset + limit < len(seen) else None}
+
+
+@app.get("/api/v1/files/stats")
+def files_stats(kind: str = None, q: str = None, mine: bool = False,
+                auth: AuthContext = Depends(get_auth)):
+    """Totals over the files the caller can see: how many, their bytes, the
+    bytes actually stored (one blob per distinct sha256), and the same by owner.
+    An admin also gets the space left on the volume the blobs live on."""
+    where, params = _files_where(kind, q, mine, auth)
+    seen = [f for f in db.query(f"SELECT * FROM files{where}", params) if _can_see_file(auth, f)]
+    blob_bytes, owners = {}, {}
+    for f in seen:
+        size = int(f.get("bytes") or 0)
+        blob_bytes[f["sha256"]] = size
+        o = owners.setdefault(f.get("owner") or "", {"owner": f.get("owner") or "", "files": 0, "bytes": 0})
+        o["files"] += 1
+        o["bytes"] += size
+    out = {"files": len(seen), "bytes": sum(int(f.get("bytes") or 0) for f in seen),
+           "stored_bytes": sum(blob_bytes.values()), "blobs": len(blob_bytes),
+           "oldest": min((f["created_at"] for f in seen), default=None),
+           "newest": max((f["created_at"] for f in seen), default=None),
+           "by_owner": sorted(owners.values(), key=lambda o: -o["bytes"])}
+    if auth.is_admin():
+        out["volume_free_bytes"] = blobs.free_bytes()
+    return out
 
 
 @app.get("/api/v1/files/{file_id}")
