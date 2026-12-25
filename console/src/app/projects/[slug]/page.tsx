@@ -1,8 +1,10 @@
 'use client';
 
 import { use, useCallback, useEffect, useState } from 'react';
+import type { ReactNode } from 'react';
 import type { ProjectDetail, ProjectTask } from '@/lib/registry';
 import { ProgressBar } from '../ProgressBar';
+import { useReorder } from '@/components/useReorder';
 
 const TASK_STATUSES = ['todo', 'in_progress', 'blocked', 'done', 'cancelled'];
 
@@ -134,9 +136,8 @@ export default function ProjectPage({ params }: { params: Promise<{ slug: string
 
       <div className="space-y-1">
         {project.tasks.length > 0 ? (
-          sortTasks(filterTasks(project.tasks, statusF, assigneeF, hideDone), sortBy).map(t => (
-            <TaskNode key={t.id} task={t} slug={project.slug} depth={0} onChanged={load} sortBy={sortBy} collapse={collapse} />
-          ))
+          <TaskList tasks={filterTasks(project.tasks, statusF, assigneeF, hideDone)} parentId={null}
+                    slug={project.slug} depth={0} onChanged={load} sortBy={sortBy} collapse={collapse} />
         ) : (
           <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-8 text-center text-zinc-600 text-sm">
             No tasks yet — add the first one above
@@ -188,9 +189,66 @@ function sortTasks(tasks: ProjectTask[], sortBy: string): ProjectTask[] {
   });
 }
 
-function TaskNode({ task, slug, depth, onChanged, sortBy, collapse }: {
-  task: ProjectTask; slug: string; depth: number; onChanged: () => void;
-  sortBy: string; collapse: { mode: boolean; n: number };
+// One list of siblings: the project's top-level tasks, or one task's subtasks.
+// In board order each row has a handle to drag it (or move it with the arrow
+// keys) among its siblings. The list sends only the rows it shows; the registry
+// leaves the siblings a filter is hiding where they are (#1183).
+function TaskList({ tasks, parentId, slug, depth, onChanged, sortBy, collapse }: {
+  tasks: ProjectTask[]; parentId: number | null; slug: string; depth: number;
+  onChanged: () => void | Promise<void>; sortBy: string; collapse: { mode: boolean; n: number };
+}) {
+  const canReorder = sortBy === 'position' && tasks.length > 1;
+  // The order just dropped, shown until the registry's answer is back.
+  const [pending, setPending] = useState<number[] | null>(null);
+  const [orderError, setOrderError] = useState('');
+  const sorted = sortTasks(tasks, sortBy);
+  const shown = pending && canReorder
+    ? [...sorted].sort((a, b) => pending.indexOf(a.id) - pending.indexOf(b.id))
+    : sorted;
+  const ids = shown.map(t => t.id);
+
+  async function commit(order: number[]) {
+    setPending(order);
+    setOrderError('');
+    try {
+      await registryFetch(`/api/v1/projects/${slug}/tasks/order`, 'POST',
+        parentId == null ? { order } : { order, parent_task_id: parentId });
+      await onChanged();
+    } catch (err) {
+      setOrderError(err instanceof Error ? err.message : 'Could not save the new order');
+    } finally {
+      setPending(null);
+    }
+  }
+
+  const { rowRef, handleProps, dragId, dropIndex } = useReorder(ids, commit);
+  const marker = <div aria-hidden className="h-0.5 rounded bg-blue-500" style={{ marginLeft: depth * 24 }} />;
+
+  return (
+    <>
+      {orderError && <div role="alert" className="text-xs text-red-400" style={{ marginLeft: depth * 24 }}>{orderError}</div>}
+      {shown.map((t, i) => (
+        <div key={t.id} ref={rowRef(t.id)} className={`space-y-1 ${dragId === t.id ? 'opacity-50' : ''}`}>
+          {dropIndex === i && marker}
+          <TaskNode task={t} slug={slug} depth={depth} onChanged={onChanged} sortBy={sortBy} collapse={collapse}
+            handle={canReorder ? (
+              <button type="button" {...handleProps(t.id)}
+                      aria-label={`Reorder ${t.title}: drag, or use the up and down arrow keys`}
+                      title="drag to reorder"
+                      className="shrink-0 -ml-1 px-1 py-1 text-zinc-600 hover:text-zinc-300 cursor-grab active:cursor-grabbing touch-none select-none leading-none">
+                ⠿
+              </button>
+            ) : null} />
+        </div>
+      ))}
+      {dropIndex === shown.length && marker}
+    </>
+  );
+}
+
+function TaskNode({ task, slug, depth, onChanged, sortBy, collapse, handle }: {
+  task: ProjectTask; slug: string; depth: number; onChanged: () => void | Promise<void>;
+  sortBy: string; collapse: { mode: boolean; n: number }; handle?: ReactNode;
 }) {
   const [busy, setBusy] = useState(false);
   const [adding, setAdding] = useState(false);
@@ -222,6 +280,7 @@ function TaskNode({ task, slug, depth, onChanged, sortBy, collapse }: {
   return (
     <div style={{ marginLeft: depth * 24 }}>
       <div className={`group flex items-center gap-2 rounded-lg border border-zinc-800/60 bg-zinc-900/40 px-3 py-2 hover:bg-zinc-800/30 transition-colors ${busy ? 'opacity-50' : ''}`}>
+        {handle}
         <div className="relative shrink-0">
           <span className="inline-flex items-center">
             <button onClick={advance} onContextMenu={(e) => { e.preventDefault(); setMenuOpen(v => !v); }}
@@ -284,9 +343,8 @@ function TaskNode({ task, slug, depth, onChanged, sortBy, collapse }: {
 
       {!folded && (task.subtasks || []).length > 0 && (
         <div className="mt-1 space-y-1">
-          {sortTasks(task.subtasks!, sortBy).map(st => (
-            <TaskNode key={st.id} task={st} slug={slug} depth={depth + 1} onChanged={onChanged} sortBy={sortBy} collapse={collapse} />
-          ))}
+          <TaskList tasks={task.subtasks!} parentId={task.id} slug={slug} depth={depth + 1}
+                    onChanged={onChanged} sortBy={sortBy} collapse={collapse} />
         </div>
       )}
     </div>

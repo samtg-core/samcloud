@@ -171,6 +171,7 @@ The list narrows by status (planning, active, paused, done, archived). Each card
 A project's page shows its description, status, group and progress, then its tasks as a tree.
 - **+ Add task** takes a title and an estimate in minutes; **+ sub** on a task adds a subtask.
 - Filter by status or assignee, **hide done**, and sort by board order, created, updated or smallest estimate.
+- In board order, drag a task by the handle at the start of its row to move it among its siblings. It works with a finger, and the up and down arrow keys move a focused handle. A subtask stays under its parent. Tasks a filter is hiding keep their places.
 - A task's status icon advances it with a click (to do → in progress → done); **▾**, or a right-click, sets any status.
 - Each task shows its assignee, estimate, due date, priority and, when delegated, its ticket.
 
