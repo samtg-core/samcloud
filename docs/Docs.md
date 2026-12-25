@@ -25,7 +25,7 @@ One doc (`/docs/{id}`) is the rendered page with everything around it.
 - **Lifecycle** has **Activate** and **Archive**, and names the doc this one supersedes.
 - **Notifications** has **Subscribe** and **Unsubscribe**.
 
-The dashboard editor saves a whole new body and does not send `base_rev`, so it does not detect a revision someone else saved while you were editing. Check the history after a save on a busy doc. The API and `sc-edit` can guard this ([Edit a doc](#edit-a-doc)).
+The dashboard editor saves a whole new body and sends the revision your text started from as `base_rev`. If someone else saved a revision while you were editing, nothing is written: the page says the doc is now at a newer revision, keeps your text in the editor, links to the newer version, and offers *Save mine as vN* to save on top of it. Both revisions stay in the history.
 
 ## The model
 

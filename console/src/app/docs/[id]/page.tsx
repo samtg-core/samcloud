@@ -45,6 +45,11 @@ export default function DocDetailPage({ params }: { params: Promise<{ id: string
   const [editNote, setEditNote] = useState('');
   const [saving, setSaving] = useState(false);
   const dirty = useRef(false);
+  // The revision the editor's text started from. Save sends it as base_rev, so
+  // a doc someone else revised meanwhile answers 409 instead of being
+  // overwritten (#1182). `conflictRev` is that newer head while it is unresolved.
+  const baseRev = useRef<number | null>(null);
+  const [conflictRev, setConflictRev] = useState<number | null>(null);
 
   const [commentBody, setCommentBody] = useState('');
   const [commenting, setCommenting] = useState(false);
@@ -59,7 +64,7 @@ export default function DocDetailPage({ params }: { params: Promise<{ id: string
       if (res.ok) {
         const d: DocDetail = await res.json();
         setDoc(d);
-        if (rev == null && !dirty.current) setEditBody(d.body);  // keep editor primed
+        if (rev == null && !dirty.current) { setEditBody(d.body); baseRev.current = d.current_rev; }  // keep editor primed
       } else {
         const e = await res.json().catch(() => ({}));
         setError(e.detail || 'Could not load doc');
@@ -114,13 +119,35 @@ export default function DocDetailPage({ params }: { params: Promise<{ id: string
     }
   }
 
-  async function handleSaveEdit(e: React.FormEvent) {
-    e.preventDefault();
+  // `over` is the head the writer has been shown and chose to save on top of.
+  async function saveEdit(over?: number) {
     if (!editBody.trim()) return;
     setSaving(true);
-    const ok = await mutate('POST', `/api/v1/docs/${docId}/revisions`, { body: editBody, note: editNote || null });
-    if (ok) { dirty.current = false; setEditNote(''); setEditing(false); setViewRev(null); await loadDoc(null); await loadHistory(); }
+    setActionError('');
+    try {
+      const res = await fetch(`${PROXY}?path=${encodeURIComponent(`/api/v1/docs/${docId}/revisions`)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ body: editBody, note: editNote || null, base_rev: over ?? baseRev.current }),
+      });
+      if (res.ok) {
+        dirty.current = false; setConflictRev(null); setEditNote(''); setEditing(false); setViewRev(null);
+        await loadDoc(null); await loadHistory();
+      } else {
+        const d = await res.json().catch(() => ({}));
+        const head = res.status === 409 ? d?.detail?.current_rev : null;
+        if (typeof head === 'number') setConflictRev(head);   // the text stays in the editor
+        else setActionError(typeof d.detail === 'string' ? d.detail : `Failed (${res.status})`);
+      }
+    } catch {
+      setActionError('Could not connect to registry');
+    }
     setSaving(false);
+  }
+
+  async function handleSaveEdit(e: React.FormEvent) {
+    e.preventDefault();
+    await saveEdit();
   }
 
   function cancelEdit() {
@@ -129,6 +156,8 @@ export default function DocDetailPage({ params }: { params: Promise<{ id: string
     setEditNote('');
     setEditing(false);
     setActionError('');
+    setConflictRev(null);
+    loadDoc(viewRev); loadHistory();   // pick up anything held back while typing
   }
 
   async function handleComment(e: React.FormEvent) {
@@ -219,7 +248,7 @@ export default function DocDetailPage({ params }: { params: Promise<{ id: string
           {editing ? (
             <form onSubmit={handleSaveEdit} className="space-y-3">
               <h3 className="text-xs font-semibold text-zinc-400 uppercase tracking-wide">
-                Editing — Save creates revision v{doc.current_rev + 1}
+                Editing — Save creates revision v{(conflictRev ?? doc.current_rev) + 1}
               </h3>
               <textarea
                 value={editBody}
@@ -234,6 +263,23 @@ export default function DocDetailPage({ params }: { params: Promise<{ id: string
                 placeholder="Edit summary (why) — optional"
                 className="w-full rounded-md border border-zinc-700 bg-zinc-800 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:border-blue-500 focus:outline-none"
               />
+              {conflictRev != null && (
+                <div role="alert" className="rounded-md border border-amber-500/20 bg-amber-500/5 px-3 py-2 text-xs text-amber-400 space-y-2">
+                  <p>
+                    This doc changed while you were editing. It is now at v{conflictRev}, and you started from v{baseRev.current}.
+                    Nothing was saved, and your text is still here.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <a href={`/docs/${docId}`} target="_blank" rel="noreferrer" className="underline hover:text-amber-300">
+                      Open v{conflictRev} in a new tab
+                    </a>
+                    <button type="button" disabled={saving} onClick={() => saveEdit(conflictRev)}
+                      className="rounded-md border border-amber-500/30 px-2.5 py-1 hover:bg-amber-500/10 disabled:opacity-50">
+                      Save mine as v{conflictRev + 1}
+                    </button>
+                  </div>
+                </div>
+              )}
               <div className="flex items-center gap-3">
                 <AttachButton
                   linkTo={{ target_type: 'doc', target_id: String(docId) }}
