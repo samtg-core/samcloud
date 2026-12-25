@@ -1,4 +1,4 @@
-<!-- SKILL_VERSION: 3.30.0 -->
+<!-- SKILL_VERSION: 3.31.0 -->
 # tools — the API, the write tool, the helpers, the machines
 
 ## The API
@@ -295,6 +295,21 @@ GET    /gateway/host-key                 the gateway's own host keys, so a devic
 Clear the pin only when you know why the key changed — a device rebuilt or
 re-keyed on purpose. The next hop pins what it then presents. The first hop to a
 device with no pin records its key and needs nobody.
+
+## Run a long job
+
+```
+tmux new -d -s build '<command> > ~/build.log 2>&1; echo $? > ~/build.exit'
+tail -n 20 ~/build.log                        watch it
+cat ~/build.exit                              its exit code, once it has ended
+tmux kill-session -t build                    stop it
+```
+
+Start any job that can outlive one command (a build, a test run, a recording) detached, then read its log and exit file with short commands. The job runs as long as it needs.
+
+- **The time limit is your client's, not the machine's.** Claude Code stops a foreground command at 10 minutes. It stops a background one at 30 minutes, or up to 2 hours if you set its timeout. A job in `tmux` is outside both.
+- **Lease inside the job.** Take the lease in the script `tmux` runs, and release it there once the work's processes have exited. If you ask for a `--ttl`, run `sc-lease hold` in the same script, so the lease lasts as long as the work.
+- **Stop the work, then release.** Check that the processes the job started have exited before you release its lease.
 
 ## Bring a machine or an account onto the plane
 
