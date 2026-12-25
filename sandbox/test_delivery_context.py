@@ -23,14 +23,17 @@ with tempfile.TemporaryDirectory() as td:
                "payload": {"body": "Keep this exact criterion: answer only the question."}}
     for prompt in (rail.wake_prompt("thread-18", [record, comment], False),
                    rail.wake_prompt("thread-18", [record, comment], True),
-                   rail.continue_prompt("thread-18", [record, comment]),
                    rail.oneshot_prompt("thread-18", [record, comment], fresh=True)):
         assert prompt.count(sibling) == 1
         assert prompt.count(pending) == 1
         assert record["read_object"] in prompt
         assert comment["payload"]["body"] in prompt
+    # A running conversation was told once, at its birth or resume.
+    running = rail.continue_prompt("thread-18", [record, comment])
+    assert sibling not in running and pending not in running
+    assert record["read_object"] in running and comment["payload"]["body"] in running
     no_siblings = {**comment, "siblings_text": ""}
-    assert "Other open conversations" not in rail.continue_prompt("thread-18", [no_siblings])
+    assert "Other open conversations" not in rail.wake_prompt("thread-18", [no_siblings], False)
     publish = {**record, "id": 3, "event_type": "doc.published"}
     assert rail._receiver_rows([publish, comment], {"sid": "receiver"}, "reviewer") == [comment]
     assert rail._receiver_rows([publish], None, "reviewer") == []
@@ -50,8 +53,7 @@ with tempfile.TemporaryDirectory() as td:
           "_held": lambda key: {"conversation_id": "receiver"},
           "_emit": lambda text, key: emitted.append(text)}
     exec(compile(ast.Module(body=defs + [render], type_ignores=[]), "subscriber-render", "exec"), ns)
-    assert len(emitted) == 1 and emitted[0].count(sibling) == 1
-    assert emitted[0].count(pending) == 1
+    assert len(emitted) == 1 and sibling not in emitted[0] and pending not in emitted[0]
     assert record["read_object"] in emitted[0]
     assert comment["payload"]["body"] in emitted[0]
     ns["_obj"] = lambda r: "task 7" if r.get("task_id") else "doc 386"
@@ -61,6 +63,10 @@ with tempfile.TemporaryDirectory() as td:
     ns["groups"] = {"thread-18": [record, latest]}
     exec(compile(ast.Module(body=[render], type_ignores=[]), "subscriber-render", "exec"), ns)
     assert emitted[-1].startswith("Shared conversation — thread 18 · latest on task 7: current task\n")
+    ns["groups"] = {"thread-18": [comment]}
+    exec(compile(ast.Module(body=[render], type_ignores=[]), "subscriber-render", "exec"), ns)
+    assert emitted[-1].count(sibling) == 1 and emitted[-1].count(pending) == 1
+    ns["groups"] = {"thread-18": [record, latest]}
     # An untitled new object must not borrow the preceding object's title.
     latest["payload"].pop("title")
     exec(compile(ast.Module(body=[render], type_ignores=[]), "subscriber-render", "exec"), ns)

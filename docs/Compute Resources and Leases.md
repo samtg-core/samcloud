@@ -118,7 +118,7 @@ Health is worked out from the last stats push: the higher of memory use and comp
 
 `POST /api/v1/lease-groups` records an immutable request spanning 2–16 distinct
 hosts. Supply a stable `request_key` and an ordered `members` list; each member
-names `resource_id`, an explicit positive `ttl_seconds`, and optional `memory_mb`,
+names `resource_id` and optionally `ttl_seconds`, `memory_mb`,
 `service_id` and `max_total_s`. Every resource must use `expiry_policy: hold`.
 All members are exclusive, normal-priority requests through the ordinary host
 queues, with `wait: true` and no wait deadline. No new queue priority is granted.
@@ -222,9 +222,10 @@ memory/TTL/service, every exclusive normal-priority lease is active and unexpire
 at that same instant, every resource uses HOLD, and cleanup has not been recorded. A pending or partly
 admitted group, a fence, release or expiry on **any** member makes it false.
 A mismatched lease link is hidden, rather than returning another resource's row.
-`authority_expires_at` is the earliest expiry among all required members when
-authoritative, otherwise null. It reveals no other member identity. A host must
-bound its local authority by that time, not just its own lease expiry. Subtract
+`authority_expires_at` is the earliest finite deadline among all required
+members. It is null when authority is absent or every lease has no expiry.
+Always check `authoritative` and obtain a fresh observation before work.
+When a deadline exists it bounds the local authority of every host. Subtract
 the entire observation request duration when mapping the server interval
 (`authority_expires_at - observed_at`) to a local monotonic clock; response or
 clock delays must not extend authority. Renewals require a fresh observation.
@@ -253,11 +254,9 @@ Unknown/lost authority must not launch a replacement or imply physical cleanup;
 claims remain until the provider observes cleanup and the owner records the
 exact receipt. Host visibility grants no coordinator write permission.
 
-There is no group, assembly or idle timeout. Member renewal uses the existing
-`POST /leases/{id}/renew` and its existing ceiling; a group does not remove that
-ceiling. Exclusive rollover and provider lifecycle integration are not supplied
-by this API. A long-lived deployment must resolve those limits before relying
-on uninterrupted service beyond a member's ceiling.
+There is no group, assembly or idle timeout. Members choose their own timing
+at admission. Renewal respects any explicit total. Exclusive rollover is
+unavailable. Ending a group still requires cleanup evidence for each member.
 
 ### Ask for a lease
 
@@ -289,18 +288,42 @@ The answer is one of three:
 | `Cannot grant exclusive lease — active leases exist` | You asked for the whole resource while others hold part of it. |
 | `queue_ahead` | It would fit, but others are queued ahead of you, and a newcomer does not jump the line. |
 
-Pass `wait_s` or `wait` and each of these except `exceeds_capacity` queues you instead. One case queues without asking: a shared request for more memory than is free right now waits up to an hour by default.
+Pass `wait_s` or `wait` and each of these except `exceeds_capacity` queues you instead. One case queues without asking: a shared request for more memory than is free right now waits until granted or cancelled unless you set `wait_s`.
 
 ### Durations
 
-| Rule | Value |
-|---|---|
-| An exclusive lease with no `ttl_seconds` | expires after **120 seconds**. An exclusive lease always expires. |
-| A shared lease with no `ttl_seconds` | has no expiry. |
-| `max_total_s` | the largest of what you ask, your TTL, and **1800 seconds** (30 minutes). |
-| The hard ceiling on `max_total_s` | **21600 seconds** (6 hours). A larger ask is clamped, not refused. |
+New shared, exclusive and group member leases have **no expiry by default**.
+Omit both timing fields for an open-ended job. Save the exact lease ID and
+explicitly release it after confirming that the workers have exited. The
+registry keeps the capacity charged across a crash or restart. If the holder
+disappears, an operator must verify physical cleanup before releasing its claim.
+The same responsibility applies to queued work that has been abandoned.
 
-Pass `max_total_s` at grant time if the work could need more than 30 minutes.
+| Requested fields | First expiry, measured from grant | Renewal |
+|---|---|---|
+| Neither | None | Returns `indefinite` and leaves the lease open |
+| `ttl_seconds` | One heartbeat interval | Extends in place with no lifetime limit |
+| `max_total_s` | The requested total | Cannot move the deadline |
+| Both | The earlier of the two | Extends up to the requested total |
+
+`duration_s` is an alias for `ttl_seconds` and takes precedence if both are
+present. Timing fields use whole positive seconds through 2147483647. An
+omitted or null field adds no clock. `wait_s` applies only in the queue.
+A poll timing out changes neither the waiting request nor the grant.
+
+For a client that requires this contract, first check `GET /api/v1/` for
+`endpoints.leases.request.timing_version == 1`. Older registries omit it.
+Check `timing_version`, `ttl_s` and `max_total_s` on the returned queued or
+active receipt, and read back the exact ID before using the device. On a
+mismatch, retain the ID for cleanup and do not start work. A null expiry
+alone also occurs on legacy grants and waiting requests.
+
+Before upgrading, check every client can read null `expires_at` and `max_total_s`.
+Set both fields explicitly for clients that need a bounded grant. Leases
+already granted or queued, and group intents already accepted, retain their
+previous timing terms. On rollback, drain new claims first. An old registry
+would reintroduce its default total on a renewable lease or add an expiry on
+promotion. Keep the two additive `timing_version` columns intact.
 
 ### The queue
 
@@ -325,9 +348,9 @@ curl -s -H @"$H" -H 'Content-Type: application/json' -X POST "$API/leases/lease_
 ```
 
 - A renewal extends the lease in place: same row, same id. `ttl_seconds` is required.
-- It never shortens a lease, and never extends it past `granted_at + max_total_s`.
+- It never shortens a lease, and respects `granted_at + max_total_s` when a total was set.
 - A lease that has already expired answers `404`; it cannot be brought back.
-- The answer's `reason` says what happened: `extended`; `at_ceiling` (the ceiling bound it); `ttl_below_granted` (your renewal TTL is shorter than what the lease was granted with, so it extends nothing and the lease will lapse); or `indefinite` (a shared lease with no expiry). `capped: true` means the ceiling bound it.
+- The answer's `reason` says what happened: `extended`; `at_ceiling` (the ceiling bound it); `ttl_below_granted` (your renewal TTL is shorter than what the lease was granted with, so it extends nothing and the lease will lapse); or `indefinite` (a lease with no expiry). `capped: true` means the ceiling bound it.
 - Renewing a queued lease moves its wait deadline out and keeps its place.
 
 ### Release
@@ -355,7 +378,7 @@ The event stream carries `resource.registered`, `resource.stats` and `resource.d
 
 ## sc-lease
 
-`sc-lease` is the queue client for a shell or a job hook: ask, block until granted, hold by renewing, release after the work's processes have exited.
+`sc-lease` is the queue client for a shell or a job hook: ask, block until granted, renew when requested, release after the work's processes have exited.
 
 ```bash
 curl -s -H @"$HOME/.samcloud/token.hdr" "$API/helpers/lease" > ~/.local/bin/sc-lease && chmod +x ~/.local/bin/sc-lease
@@ -373,7 +396,7 @@ sc-lease queue box-1/gpu-0                                           # who holds
 | Command | What it does |
 |---|---|
 | `acquire <resource>` | Requests a lease and, if queued, long-polls until it leaves the queue. Prints the lease id. Takes `--memory MB`, `--exclusive`, `--ttl S`, `--max-total S`, `--wait [S]` (no number waits with no deadline), `--service ID`, `--priority`, and `--state FILE` (writes `LEASE_ID=…` there, mode 0600). |
-| `hold <lease_id>` | Renews every `--every` seconds (a third of `--ttl` by default; `--ttl` is 1800 by default) until the lease is gone. Run it in the background. It warns when its `--ttl` is below what the lease was granted with, since such a renewal extends nothing. |
+| `hold <lease_id>` | Exits immediately for an open-ended grant after the first response. Otherwise renews every `--every` seconds (a third of `--ttl` by default; `--ttl` is 1800 by default) until the lease is gone. Run it in the background. It warns when its `--ttl` is below what the lease was granted with, since such a renewal extends nothing. |
 | `release <lease_id>` | Releases. With `--after-pids "PID …"`, it first waits for those processes to exit, up to `--timeout` (120 seconds by default). |
 | `status <lease_id>` | The lease row, with its queue position while it waits. |
 | `queue <resource>` | Free memory, the active leases, and the waiters in grant order. |

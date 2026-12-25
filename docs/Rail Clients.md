@@ -52,6 +52,8 @@ Claude Code receives messages in a resident conversation for each thread and rep
 
 **`MODEL` is an id, never an alias.** An alias such as `opus` resolves per CLI version, so two seats with different CLI versions run different models under one name. The installer writes the id and rewrites `MODEL=opus` when it finds it. A seat's CLI updates only when something runs it, so check `claude --version` on the seat itself.
 
+**After a compaction, a holder gets its tasks back.** When Claude Code compacts a holder's context, the rail adds the seat's `RAIL_AFTER_COMPACT` words, the thread it is on, its open tasks on that thread, and a count of the identity's open tasks elsewhere. The tasks are read from the plane at that moment. The rail passes this as a `SessionStart` hook with `--settings` when it starts the holder, so nothing is installed in the seat's own Claude settings and those hooks still run. A change to the words reaches a running holder at its next compaction. A native client or the batch adapter manages its own context and does not get this.
+
 **Set permissions before starting holders.** No person is present to answer their prompts. `PERMISSION_ARGS` (default `--dangerously-skip-permissions`) sets the tool policy; if you use an allowlist, include the tools the work needs and these three commands:
 
 | permission | why |
@@ -300,6 +302,7 @@ For another runtime it writes `RAIL_HOLDER=adapter` and leaves out `MODEL`. To s
 | `RAIL_CWD` | `WAKE_CWD`, else `$HOME` | where holders run, which decides the memory and project files they load. Never under `~/Documents`, `~/Desktop` or `~/Downloads` on macOS. Before starting a tmux holder, the rail marks it trusted in `~/.claude.json` |
 | `RAIL_STATE_DIR` | `~/.samcloud/rail` (the installer writes `~/.samcloud/rail-v3-prod`) | the seat's thread cache, `auth.hdr`, `quiet.json` and per-thread state |
 | `MODEL` | `claude-opus-5` | the Claude model id for holders |
+| `RAIL_AFTER_COMPACT` | a short instruction to check, update and continue the active tasks | what a Claude holder is told right after its context is compacted, above the list of its open tasks on that thread ([after a compaction](#claude-holders)). One line of text; `off` sends nothing |
 | `PERMISSION_ARGS` | `--dangerously-skip-permissions` | the Claude holder's tool policy |
 | `PLANE` | from `SAMCLOUD_PLANES` | the plane's name, exported to holders as `SAMCLOUD_PLANE`. Unset, the rail finds its `API` among the planes the serving plane names (`SAMCLOUD_PLANES`), else takes the serving plane's `SAMCLOUD_ENV` |
 | `RAIL_CLAUDE_STABLE` | `~/.local/samcloud/claude-stable/claude` | where holders run `claude` from; `off` uses `PATH` |

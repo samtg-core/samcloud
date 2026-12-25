@@ -909,3 +909,21 @@ CREATE TABLE IF NOT EXISTS wake_session_stats (
     truncations          INTEGER NOT NULL DEFAULT 0,  -- killed at the session cap
     last_truncated_at    TEXT      -- session-BUDGET signal, never a capability one
 );
+
+-- Zero means every thread of one recipient. Due rows double as a durable
+-- request to ring the recipient's existing inbox subscriber after commit.
+CREATE TABLE IF NOT EXISTS delivery_pauses (
+    id TEXT PRIMARY KEY,
+    recipient TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
+    thread_id INTEGER NOT NULL CHECK(thread_id >= 0),
+    until_s INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    UNIQUE(recipient, thread_id)
+);
+
+-- One bounded catch-up per recipient, independent of any future hold.
+CREATE TABLE IF NOT EXISTS delivery_catchups (
+    recipient TEXT PRIMARY KEY REFERENCES users(username) ON DELETE CASCADE,
+    through_id INTEGER NOT NULL,
+    remaining INTEGER NOT NULL
+);

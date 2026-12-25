@@ -5,7 +5,7 @@ Serialize reaping/checking/inserting on one connection. Publish only after this
 transaction commits. A request that cannot be granted now is queued in order
 (`wait_s`), and the registry promotes the head of the queue inside the same
 transaction that frees the bytes (release, expiry, a reap on any read). Providers
-own execution: queueing allocates nothing, a grant starts the TTL clock.
+own execution: queueing allocates nothing, a grant starts any requested clocks.
 """
 from datetime import datetime, timedelta, timezone
 import json
@@ -14,12 +14,17 @@ import sqlite3
 
 from fastapi import HTTPException
 
-# A legacy shared request over the bytes (no `wait_s`) still queues, as it always
-# did — but bounded now: a waiter that never comes back frees its place.
-DEFAULT_WAIT_S = 3600
+# Bound explicit inputs for safe datetime arithmetic. Omission has no limit.
+MAX_SECONDS = 2**31 - 1
 PRIORITY_RANK = {'critical': 0, 'high': 1, 'normal': 2, 'low': 3}
 QUEUE_ORDER = ("ORDER BY CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 "
                "WHEN 'low' THEN 3 ELSE 2 END, created_at, id")
+
+
+def first_expiry(granted, ttl, total):
+    """Heartbeat interval and total budget both start at admission."""
+    seconds = min((n for n in (ttl, total) if n is not None), default=None)
+    return (granted + timedelta(seconds=seconds)).isoformat() if seconds is not None else None
 
 
 def capacity_of(resource) -> int:
@@ -41,6 +46,10 @@ def valid_claim(row) -> bool:
     m = row['memory_mb']
     if m is not None and (type(m) is not int or m < 0):
         return False
+    if 'timing_version' in row.keys() and row['timing_version']:
+        return row['timing_version'] == 1 and all(
+            n is None or (type(n) is int and 1 <= n <= MAX_SECONDS)
+            for n in (row['ttl_s'], row['max_total_s']))
     t = row['ttl_s'] if 'ttl_s' in row.keys() else None
     if t is not None and (type(t) is not int or t < 0):
         return False
@@ -150,10 +159,11 @@ def promote(conn, resource, now_dt, *, default_ttl, invalid=None):
             break
         if q['memory_mb'] and q['memory_mb'] > available:
             break
-        ttl = q['ttl_s']
-        if exclusive and not ttl:
-            ttl = default_ttl
-        expires = (now_dt + timedelta(seconds=ttl)).isoformat() if ttl else None
+        if q['timing_version']:
+            expires = first_expiry(now_dt, q['ttl_s'], q['max_total_s'])
+        else:
+            ttl = q['ttl_s'] or (default_ttl if exclusive else None)
+            expires = first_expiry(now_dt, ttl or None, None)
         conn.execute("UPDATE leases SET status='active', granted_at=?, expires_at=?, "
                      "queue_position=NULL, exclusive=? WHERE id=? AND status='queued'",
                      (now, expires, int(exclusive), q['id']))
@@ -287,7 +297,7 @@ def reserve(db, resource_id, req, agent_id, *, default_ttl, total_floor, total_h
 
 
 def reserve_in_transaction(conn, resource_id, req, agent_id, *, default_ttl,
-                           total_floor, total_hard):
+                           total_floor, total_hard, timing_version=1):
     """Reserve through the ordinary queue in a caller-owned write transaction.
 
     The caller must hold BEGIN IMMEDIATE. This function never begins, commits,
@@ -367,47 +377,40 @@ def reserve_in_transaction(conn, resource_id, req, agent_id, *, default_ttl,
                       f'pass wait_s to join the queue'})
     lease_id = f'lease_{secrets.token_hex(8)}'
     duration = req.effective_duration_s()
-    asked_total = max(int(req.max_total_s or 0), int(duration or 0), total_floor)
-    max_total = min(asked_total, total_hard)
+    max_total = req.max_total_s
+    # An existing group may acquire a later member after an upgrade.
+    if timing_version == 0:
+        max_total = min(max(max_total or 0, duration or 0, total_floor), total_hard)
     if refusal is not None:
         wait_s = req.wait_s
-        # `wait: true` with no `wait_s` is a wait with no deadline
-        # (no timeouts as a default at any layer). expires_at stays NULL, which the
-        # reaper never selects; the row leaves the queue by promotion or by its
-        # holder's DELETE. With `wait_s` as well, the deadline stands.
-        indefinite = bool(getattr(req, 'wait', None)) and wait_s is None
-        if wait_s is None and not indefinite and refusal == 'over_bytes':
-            wait_s = DEFAULT_WAIT_S        # the legacy answer, now bounded
-        if wait_s is None and not indefinite:
+        indefinite = wait_s is None
+        if indefinite and refusal != 'over_bytes' and not getattr(req, 'wait', None):
             raise refusal
         wait_until = None if indefinite else (now_dt + timedelta(seconds=wait_s)).isoformat()
         position = waiting + 1
         conn.execute('INSERT INTO leases (id,resource_id,service_id,agent_id,model,memory_mb,'
                      'exclusive,priority,status,queue_position,created_at,expires_at,'
-                     'ttl_s,max_total_s) '
-                     "VALUES (?,?,?,?,?,?,?,?,'queued',?,?,?,?,?)",
+                     'ttl_s,max_total_s,timing_version) '
+                     "VALUES (?,?,?,?,?,?,?,?,'queued',?,?,?,?,?,?)",
                      (lease_id, resource_id, req.service_id, agent_id, req.model, req.memory_mb,
                       int(exclusive), req.priority, position, now, wait_until,
-                      duration, max_total))
+                      duration, max_total, timing_version))
         _renumber(conn, resource_id)
         position = conn.execute('SELECT queue_position FROM leases WHERE id=?',
                                 (lease_id,)).fetchone()[0]
         return ({'lease_id': lease_id, 'status': 'queued', 'queue_position': position,
                  'wait_until': wait_until, 'available_mb': available,
+                 'timing_version': timing_version, 'ttl_s': duration, 'max_total_s': max_total,
                  'requested_mb': req.memory_mb}, metadata)
-    defaulted = exclusive and not duration
-    # #827: default finite mutex TTL; preserve the grant's renewal ceiling.
-    if defaulted:
-        duration = default_ttl
-    expires = (now_dt + timedelta(seconds=duration)).isoformat() if duration else None
+    expires = first_expiry(now_dt, duration, max_total if timing_version else None)
     try:
         conn.execute('INSERT INTO leases (id,resource_id,service_id,agent_id,model,memory_mb,'
                      'exclusive,priority,status,granted_at,expires_at,created_at,'
-                     'max_total_s,ttl_s) '
-                     "VALUES (?,?,?,?,?,?,?,?,'active',?,?,?,?,?)",
+                     'max_total_s,ttl_s,timing_version) '
+                     "VALUES (?,?,?,?,?,?,?,?,'active',?,?,?,?,?,?)",
                      (lease_id, resource_id, req.service_id, agent_id, req.model, req.memory_mb,
                       int(exclusive), req.priority, now, expires, now, max_total,
-                      duration))
+                      duration, timing_version))
     except sqlite3.IntegrityError as exc:
         # #806/#849: retain the schema backstop's 409 contract. SQLite names
         # the column, not the index. Do not mask other integrity failures.
@@ -421,9 +424,8 @@ def reserve_in_transaction(conn, resource_id, req, agent_id, *, default_ttl,
             'detail': f"Exclusive lease held by {holder.get('service_id', 'unknown')}",
             'held_by': holder.get('service_id'),
             'expires_at': holder.get('expires_at')}) from None
-    metadata.update({'ttl_defaulted': defaulted,
-                     'max_total_clamped': asked_total if asked_total > total_hard else None})
     return ({'lease_id': lease_id, 'status': 'active', 'granted_at': now,
              'expires_at': expires, 'max_total_s': max_total,
+             'timing_version': timing_version, 'ttl_s': duration,
              'resource_available_mb': available - (req.memory_mb or 0)},
             metadata)

@@ -354,22 +354,62 @@ def stop_forward(slice_port: int, service_id: str) -> tuple[bool, str]:
         return False, f"Failed to stop forward: {e}"
 
 
+def _listening_ports_on_sshd() -> set[int] | None:
+    """Every IPv4 port in LISTEN inside the sshd container, or None if unreadable.
+
+    One ssh for the whole table. Asking per port costs a handshake per service
+    (about 0.27 s each), so a pass grew with the number of services (#605).
+    None is "could not look", which is not the same as "nothing is listening".
+    """
+    try:
+        result = _outer_ssh("cat /proc/net/tcp", timeout=8)
+    except subprocess.TimeoutExpired:
+        return None
+    if result.returncode != 0:
+        return None
+    ports = set()
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        # sl, local_address (HEXIP:HEXPORT), rem_address, st; 0A = LISTEN.
+        if len(fields) > 3 and fields[3] == "0A":
+            ports.add(int(fields[1].rsplit(":", 1)[1], 16))
+    return ports
+
+
+def _still_wanted(d: dict) -> bool:
+    """Whether the service still has this forward port.
+
+    A pass runs beside requests, so a service can be deleted after the pass read
+    its list. Starting its forward then would leave a listener nobody owns.
+    """
+    row = db.query_one("SELECT slice_port FROM services WHERE id = ?", (d["service_id"],))
+    return bool(row) and row["slice_port"] == d["slice_port"]
+
+
 def reconcile_all(desired: list[dict]) -> dict:
     """Restart any forwards from `desired` that aren't currently listening.
 
-    Called on registry startup. `desired` is a list of dicts:
+    Blocking: it runs ssh and sleeps. Call it from a worker thread, never on the
+    event loop (#605). `desired` is a list of dicts:
         {slice_port, service_port, tunnel_port, service_id, device_ssh_user}
 
-    Returns a summary dict for logging.
+    Returns a summary dict for logging. Raises RuntimeError when sshd cannot be
+    read, so the caller retries next pass instead of restarting every forward.
     """
     started = []
     skipped = []
     failed = []
+    desired = [d for d in desired if d.get("tunnel_port") and d.get("slice_port")]
+    if not desired:
+        return {"started": started, "skipped": skipped, "failed": failed}
+    listening = _listening_ports_on_sshd()
+    if listening is None:
+        raise RuntimeError("could not read the listening ports inside sshd")
     for d in desired:
-        if not d.get("tunnel_port") or not d.get("slice_port"):
-            continue
-        if _is_listening_on_sshd(d["slice_port"]):
+        if d["slice_port"] in listening:
             skipped.append(d["service_id"])
+            continue
+        if not _still_wanted(d):
             continue
         ok, msg = start_forward(
             slice_port=d["slice_port"],

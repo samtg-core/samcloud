@@ -456,6 +456,35 @@ class NativeHolder(unittest.TestCase):
         self.assertEqual(once[once.index("--session-id")+1], "new-id")
         self.assertEqual(once[once.index("--output-format")+1], "json")
         self.assertNotIn("--input-format", once)
+        hooks = json.loads(stream[stream.index("--settings")+1])["hooks"]
+        self.assertEqual([h["matcher"] for h in hooks["SessionStart"]], ["compact"])
+        self.assertIn("after-compact", hooks["SessionStart"][0]["hooks"][0]["command"])
+        self.rail.AFTER_COMPACT = ""
+        self.assertNotIn("--settings", self.rail._stream_command("same-id", True))
+
+    def test_after_compaction_lists_this_threads_open_tasks(self):
+        self.rail.STREAM_CMD = ""
+        self.rail.AFTER_COMPACT = "SEAT WORDS"
+        self.rail._whoami = lambda: "tester"
+        self.rail._thread_id_of = lambda key: int(key[7:])
+        self.rail.load_registry = lambda: {"thread-41": {"sid": "conv-1", "thread_id": 2897}}
+        rows = {"in_progress": [{"id": 7, "title": "current", "thread_id": 41},
+                                {"id": 8, "title": "a sibling's", "thread_id": 42}],
+                "todo": [{"id": 9, "title": "next", "thread_id": 41}]}
+        self.rail._api = lambda method, path, *a, **k: {
+            "tasks": rows["in_progress" if "status=in_progress" in path else "todo"]}
+        text = self.rail.after_compact("conv-1")
+        self.assertTrue(text.startswith("SEAT WORDS\nYou are on thread 41"))
+        self.assertIn("- task 7 · in progress · current", text)
+        self.assertIn("- task 9 · todo · next", text)
+        self.assertNotIn("a sibling's", text)
+        self.assertIn("on other threads: 1.", text)
+        def broken(*a, **k):
+            raise OSError("down")
+        self.rail._api = broken
+        text = self.rail.after_compact("conv-1")
+        self.assertIn("SEAT WORDS", text)
+        self.assertIn("could not be read (OSError)", text)
 
 
 if __name__ == "__main__":

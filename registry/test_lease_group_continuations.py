@@ -359,3 +359,20 @@ def test_another_real_expired_hold_still_blocks_continuation(client, hosts):
     before = snapshot()
     assert send(client, old).status_code == 409
     assert snapshot() == before
+
+
+def test_only_deadlines_carry_to_clean_successor_without_heartbeat(client, hosts):
+    intent = {'request_key': 'deadline-only', 'members': [
+        {'resource_id': resource, 'memory_mb': 1000, 'max_total_s': 45} for resource in hosts]}
+    old = client.post(ROOT, json=intent).json()
+    start = datetime.now(timezone.utc) - timedelta(minutes=1)
+    db.execute('UPDATE leases SET granted_at=?,expires_at=?',
+               (start.isoformat(), (start + timedelta(seconds=45)).isoformat()))
+    expired = client.get(f"{ROOT}/{old['id']}").json()
+    new = send(client, expired).json()
+    assert new['phase'] == 'admitted'
+    for member in new['members']:
+        row = db.query_one('SELECT * FROM leases WHERE id=?', (member['lease_id'],))
+        assert row['ttl_s'] is None and row['max_total_s'] == 45
+        assert (datetime.fromisoformat(row['expires_at']) -
+                datetime.fromisoformat(row['granted_at'])) == timedelta(seconds=45)

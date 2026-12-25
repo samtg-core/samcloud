@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LEASE_VERSION: 1.3.2
+# LEASE_VERSION: 1.4.0
 # Served as GET /api/v1/helpers/lease. Install from the plane you lease on:
 #   curl -s -H @"$HOME/.samcloud/__TOKEN_HDR__" __API__/helpers/lease > ~/.local/bin/sc-lease && chmod +x ~/.local/bin/sc-lease
 # sc-lease — the compute queue client. Acquire a lease on a registered resource
@@ -12,7 +12,7 @@
 #                                            --wait with no number waits with no deadline
 #                    [--state FILE]          prints the lease id; exit 0 granted,
 #                                            3 wait ran out, 4 refused (detail on stderr)
-#   sc-lease hold <lease_id> [--ttl S] [--every S]   renew until the lease is gone (run with &)
+#   sc-lease hold <lease_id> [--ttl S] [--every S]   renew a timed lease (open leases need no hold)
 #   sc-lease release <lease_id> [--after-pids "PID …"] [--timeout S] [--retry S]
 #                                            wait for the pids to exit (bounded), then release;
 #                                            no answer, a 5xx or a 429 is retried with back-off
@@ -178,14 +178,20 @@ print(json.dumps(d))' "$memory" "$exclusive" "$ttl" "$maxtotal" "$wait_s" "$serv
     [ "$status" = "queued" ] && say "still queued, position $(field queue_position)"
   done
   case "$status" in
-    active) say "granted $id on $target, expires $(field expires_at)"; printf '%s\n' "$id"; exit 0 ;;
+    active)
+      timing=$(python3 -c 'import json,sys
+d=json.load(sys.stdin)
+print("expiry unknown" if "expires_at" not in d else
+      "no expiry, release after cleanup" if d["expires_at"] is None else
+      "expires " + d["expires_at"])' <<< "$resp")
+      say "granted $id on $target, $timing"
+      printf '%s\n' "$id"; exit 0 ;;
     *) say "$id left the queue as '$status' ($(field expiry_reason)) — not granted"; printf '%s\n' "$id"; exit 3 ;;
   esac ;;
 hold)
   # A renew with no answer (the plane restarting) is retried at the next beat, not the end of the hold.
-  # The first renewal goes out at once: an exclusive lease that named no TTL is granted 120 s,
-  # so a hold that slept a full beat first could arrive after its lease had already expired
-  # (5 Dec, task 1852). A beat that reaches the TTL is pulled in to a third of it.
+  # Renew immediately for timed grants, including legacy ones. An open
+  # grant needs only explicit release and no background renewal process.
   ttl="${ttl:-1800}"; every="${every:-$(( ttl / 3 > 0 ? ttl / 3 : 1 ))}"; soft=1
   if [ "$every" -gt $(( ttl / 2 )) ]; then
     say "--every $every would let a --ttl $ttl lease lapse between renewals; renewing every $(( ttl / 3 > 0 ? ttl / 3 : 1 ))s"
@@ -196,7 +202,17 @@ hold)
     [ -n "$first" ] || sleep "$every"; first=""
     call POST "/leases/$target/renew" "{\"ttl_seconds\": $ttl}"
     case "$code" in
-      2*) [ "$(field reason)" = "ttl_below_granted" ] && say "renewal extends nothing: --ttl $ttl is below the grant" ;;
+      2*) case "$(field reason)" in
+            indefinite)
+              if python3 -c 'import json,sys
+r=json.load(sys.stdin)
+sys.exit(0 if r.get("lease_id")==sys.argv[1] and r.get("status")=="active"
+         and r.get("expires_at", False) is None else 1)' "$target" <<< "$resp"; then
+                say "no expiry on $target, release after cleanup"; exit 0
+              fi
+              say "unexpected renewal receipt for $target, still holding" ;;
+            ttl_below_granted) say "renewal extends nothing: --ttl $ttl is below the grant" ;;
+          esac ;;
       # Only the plane's own answer for this lease ends the hold ("Lease <id> not found", "… is
       # released, not active", "… left the queue"). A route 404 mid-restart is retried, so the
       # lease isn't let go while the work runs.

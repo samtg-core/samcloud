@@ -8,6 +8,7 @@ import errno
 import hashlib
 import json
 import os
+import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch, MagicMock
@@ -1755,18 +1756,8 @@ class TestExclusiveLeaseIsAtomic:
 # ===========================================================================
 
 
-class TestExclusiveLeaseAlwaysExpires:
-    """#827 — an exclusive lease outliving its holder closed a healthy pool, and
-    the worse shape had nothing to outlive: 2026-09-25 00:05Z,
-    lease_2c50d13a01b120ac on claude-services/gpu-pool, exclusive,
-    `expires_at` NULL, because the caller sent no duration and "null = indefinite"
-    is what LeaseRequest documents. For a memory reservation that is honest; for a
-    mutex it is an unbounded outage, since the only party that can retract the
-    claim is the one that has gone away.
-
-    Four incidents by 2026-09-27: two dead holders with a TTL (12 min and 2 min of
-    an idle pool), one with no TTL at all, and one killed 21 ms after a predicate
-    read the pool free."""
+class TestExclusiveLeaseTiming:
+    """Both shared and whole-resource grants use explicit timing."""
 
     def _pool(self, client, dev_id):
         _register_device(client, dev_id, dev_id)
@@ -1778,22 +1769,23 @@ class TestExclusiveLeaseAlwaysExpires:
         assert r.status_code == 200, r.text
         return f"/api/v1/resources/{dev_id}/pool"
 
-    def test_an_exclusive_lease_with_no_duration_still_expires(self, client):
-        """The 00:05Z shape. `{}` on an exclusive resource must not be immortal."""
+    def test_an_exclusive_lease_requires_release_by_default(self, client):
         url = self._pool(client, "ttl-host-a")
-        r = client.post(url + "/leases", json={})
-        assert r.status_code == 200, r.text
-        assert r.json()["expires_at"], "an exclusive lease was granted with no expiry"
+        grant = client.post(url + "/leases", json={}).json()
+        assert grant["expires_at"] is grant["max_total_s"] is None
+        assert client.post(url + "/leases", json={}).status_code == 409
+        assert client.delete("/api/v1/leases/" + grant["lease_id"]).status_code == 200
+        assert client.post(url + "/leases", json={}).status_code == 200
 
-    def test_the_default_is_audited_so_the_caller_can_be_found(self, client):
-        """Clamping rather than refusing keeps a seat working mid-restart; the
-        audit row is the part that stops it being silent."""
+    def test_grant_audit_names_the_terms_without_a_default(self, client):
         import db as _db
+        import json
         url = self._pool(client, "ttl-host-b")
         lid = client.post(url + "/leases", json={}).json()["lease_id"]
-        rows = _db.query("SELECT * FROM audit_log WHERE action = 'lease.ttl_defaulted' "
-                         "AND target = ?", (lid,))
-        assert rows, "no audit row naming the caller that relied on no expiry"
+        rows = _db.query("SELECT action,detail FROM audit_log WHERE target = ?", (lid,))
+        assert [r["action"] for r in rows] == ["lease.granted"]
+        detail = json.loads(rows[0]["detail"])
+        assert detail["ttl_seconds"] is detail["max_total_s"] is detail["expires_at"] is None
 
     def test_a_caller_that_asks_for_a_duration_keeps_it(self, client):
         """Clamping must not overwrite an explicit TTL."""
@@ -1878,13 +1870,13 @@ class TestRenewExtendsInPlace:
     1500s while its generation was wedged and would have answered every
     heartbeat."""
 
-    def _lease(self, client, dev_id, ttl, mode="exclusive"):
+    def _lease(self, client, dev_id, ttl, mode="exclusive", **terms):
         _register_device(client, dev_id, dev_id)
         client.post("/api/v1/resources", json={
             "device_id": dev_id, "name": "pool", "type": "accelerator",
             "provider": "exo", "allocation_mode": mode,
             "specs": {"unified_memory_mb": 65536}})
-        body = {} if ttl is None else {"ttl_seconds": ttl}
+        body = dict(terms, ttl_seconds=ttl)
         r = client.post(f"/api/v1/resources/{dev_id}/pool/leases", json=body)
         assert r.status_code == 200, r.text
         return r.json()
@@ -1975,7 +1967,7 @@ class TestRenewExtendsInPlace:
         """Granted at the ceiling, a renewal is accepted and extends nothing. It
         must report that rather than look like an extension — this is exactly
         stage (a) on the gateway, whose TTL is the ceiling."""
-        got = self._lease(client, "renew-host-c", 1800)
+        got = self._lease(client, "renew-host-c", 1800, max_total_s=1800)
         r = client.post(f"/api/v1/leases/{got['lease_id']}/renew",
                         json={"ttl_seconds": 1800})
         assert r.status_code == 200, r.text
@@ -2101,7 +2093,7 @@ class TestRenewExtendsInPlace:
                         json={"ttl_seconds": 600})
         assert r.json()["reason"] == "extended", r.json()
 
-        at_ceiling = self._lease(client, "reason-host-b", 1800)
+        at_ceiling = self._lease(client, "reason-host-b", 1800, max_total_s=1800)
         r = client.post(f"/api/v1/leases/{at_ceiling['lease_id']}/renew",
                         json={"ttl_seconds": 1800})
         assert r.json()["reason"] == "at_ceiling", r.json()
@@ -2127,7 +2119,7 @@ class TestRenewExtendsInPlace:
         "no extension" for a renewal that extended. The reason resolves it:
         `extended` wins."""
         import db as _db
-        got = self._lease(client, "reason-host-e", 600)
+        got = self._lease(client, "reason-host-e", 600, max_total_s=1800)
         # Granted 1750s ago, so the ceiling is 50s away — and still live, with 20s
         # to run. Asking for 600 can only reach the ceiling: +30s, and capped.
         import datetime as _dt
@@ -2178,20 +2170,21 @@ class TestRenewExtendsInPlace:
         held = (_dt.datetime.fromisoformat(body["expires_at"]) - granted).total_seconds()
         assert held > 1800, f"did not pass the old global ceiling: {held}s"
 
-    def test_the_ceiling_defaults_to_the_greater_of_the_default_and_the_ttl(self, client):
-        """A caller naming only a TTL gets what it always got; one naming a TTL above
-        the default is not silently capped below its own grant."""
-        short = self._lease(client, "maxtot-host-b", 60)
-        assert short["max_total_s"] == 1800, short
-        long_one = self._lease(client, "maxtot-host-c", 3600)
-        assert long_one["max_total_s"] == 3600, long_one
+    def test_heartbeat_alone_has_no_total_limit(self, client):
+        for ttl in (60, 3600):
+            got = self._lease(client, f"ttl-only-{ttl}", ttl)
+            assert got["max_total_s"] is None
+            r = client.post(f"/api/v1/leases/{got['lease_id']}/renew",
+                            json={"ttl_seconds": 7200}).json()
+            assert r["reason"] == "extended" and r["capped"] is False
+            assert r["max_total_s"] is None
 
     def test_a_row_granted_before_the_column_falls_back_to_the_default(self, client):
         """NULL means "the registry default" — every lease granted before this
         column says NULL, and they must keep renewing rather than fail."""
         import db as _db
         got = self._lease(client, "maxtot-host-d", 60)
-        _db.execute("UPDATE leases SET max_total_s = NULL WHERE id = ?",
+        _db.execute("UPDATE leases SET max_total_s = NULL, timing_version = 0 WHERE id = ?",
                     (got["lease_id"],))
         r = client.post(f"/api/v1/leases/{got['lease_id']}/renew",
                         json={"ttl_seconds": 600})
@@ -2199,35 +2192,20 @@ class TestRenewExtendsInPlace:
         assert r.json()["max_total_s"] == 1800, r.json()
         assert r.json()["reason"] == "extended", r.json()
 
-    def test_max_total_s_is_clamped_to_the_registry_hard_limit(self, client):
-        """Without a hard limit the field undoes the ceiling it implements: any
-        caller could send 10**9 and renew forever. Clamped rather than refused, and
-        audited so the caller asking for too much is findable."""
-        import db as _db
-        _register_device(client, "hard-host-a", "hard-host-a")
-        client.post("/api/v1/resources", json={
-            "device_id": "hard-host-a", "name": "pool", "type": "accelerator",
-            "provider": "exo", "allocation_mode": "exclusive",
-            "specs": {"unified_memory_mb": 65536}})
-        got = client.post("/api/v1/resources/hard-host-a/pool/leases",
-                          json={"ttl_seconds": 120, "max_total_s": 10 ** 9}).json()
-        assert got["max_total_s"] == 21600, got
-        rows = _db.query("SELECT * FROM audit_log WHERE action = 'lease.max_total_clamped' "
-                         "AND target = ?", (got["lease_id"],))
-        assert rows, "a clamp with no audit row is a limit nobody can trace"
-        # And asking for a billion seconds on the renewal gets exactly the limit:
-        # it extends (so `extended` wins, as it must when both are true) and stops
-        # at granted + 21600 rather than anywhere near what was asked for.
-        r = client.post(f"/api/v1/leases/{got['lease_id']}/renew",
-                        json={"ttl_seconds": 10 ** 9})
-        body = r.json()
-        assert body["max_total_s"] == 21600, body
-        assert body["capped"] is True, body
-        assert body["reason"] == "extended", body
+    @pytest.mark.parametrize("total", [15, 36000])
+    def test_explicit_total_is_honoured_even_outside_old_bounds(self, client, total):
         import datetime as _dt
-        held = (_dt.datetime.fromisoformat(body["expires_at"])
-                - _dt.datetime.fromisoformat(body["granted_at"])).total_seconds()
-        assert abs(held - 21600) < 2, f"ceiling not honoured: held {held}s"
+        got = self._lease(client, "explicit-total", 120, max_total_s=total)
+        def span(lease):
+            return (_dt.datetime.fromisoformat(lease["expires_at"])
+                    - _dt.datetime.fromisoformat(lease["granted_at"])).total_seconds()
+        assert span(got) == min(120, total)
+        body = client.post(f"/api/v1/leases/{got['lease_id']}/renew",
+                           json={"ttl_seconds": 40000}).json()
+        assert body["max_total_s"] == total
+        assert body["capped"] is True
+        assert body["reason"] == ("extended" if total > 120 else "at_ceiling")
+        assert span(body) == total
 
     def test_a_renewal_ttl_below_the_grant_names_itself(self, client):
         """Distinct from at_ceiling, because the two had one name and the adapter's
@@ -6825,6 +6803,105 @@ class TestTheSuiteDoesNotRunFirstBootSetup:
             "in $HOME — lifespan reached a real first-boot path")
 
 
+class TestForwardReconcile:
+    """#605: the reconcile pass ran ssh on the event loop, so every request
+    waited until it finished — about 10 s of each 128 on a plane with 29 forwards."""
+
+    # sshd listening on 18001 (0x4651) and 18002 (0x4652); 18003 (0x4653) is only
+    # the remote end of an established connection, which must not count.
+    PROC_NET_TCP = (
+        "  sl  local_address rem_address   st tx_queue rx_queue\n"
+        "   0: 00000000:4651 00000000:0000 0A 00000000:00000000\n"
+        "   1: 00000000:4652 00000000:0000 0A 00000000:00000000\n"
+        "   2: 0100007F:4653 0100007F:4651 01 00000000:00000000\n")
+
+    def _seed(self, ports):
+        import db
+        db.execute("INSERT INTO devices (id, name, tunnel_port, outbound_ssh_user) "
+                   "VALUES ('fwd-dev', 'fwd-dev', 10001, 'alice')")
+        for p in ports:
+            db.execute("INSERT INTO services (id, name, device_id, port, slice_port) "
+                       "VALUES (?, ?, 'fwd-dev', ?, ?)", (f"fwd-dev/s{p}", f"s{p}", p, p))
+
+    def _desired(self, ports):
+        return [{"service_id": f"fwd-dev/s{p}", "service_port": 8080, "slice_port": p,
+                 "tunnel_port": 10001, "device_ssh_user": "alice"} for p in ports]
+
+    def _outer(self, monkeypatch, returncode=0):
+        import forward
+        calls = []
+
+        def fake(cmd, timeout=15):
+            calls.append(cmd)
+            return subprocess.CompletedProcess([], returncode, self.PROC_NET_TCP, "")
+        monkeypatch.setattr(forward, "_outer_ssh", fake)
+        return calls
+
+    def test_the_pass_runs_off_the_event_loop(self, tmp_db, monkeypatch):
+        import asyncio
+        import threading
+        import forward
+        import main
+        self._seed([18001])
+        monkeypatch.setattr(main.socket, "gethostbyname", lambda h: "127.0.0.1")
+        real_run = subprocess.run      # the lifespan also runs ssh-keygen
+
+        def fake_run(cmd, *a, **k):
+            if cmd[0] == "ssh":
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return real_run(cmd, *a, **k)
+        monkeypatch.setattr(main.subprocess, "run", fake_run)
+        ran, on_loop = threading.Event(), []
+
+        def fake_reconcile(desired):
+            try:
+                asyncio.get_running_loop()
+                on_loop.append(True)
+            except RuntimeError:
+                on_loop.append(False)
+            ran.set()
+            return {"started": [], "skipped": [], "failed": []}
+        monkeypatch.setattr(forward, "reconcile_all", fake_reconcile)
+        with TestClient(_get_app()):
+            assert ran.wait(10), "the reconcile pass never ran"
+        assert on_loop[0] is False, "the reconcile pass ran on the event loop"
+
+    def test_a_steady_pass_is_one_ssh_however_many_services(self, tmp_db, monkeypatch):
+        import forward
+        calls = self._outer(monkeypatch)
+        out = forward.reconcile_all(self._desired([18001, 18002]))
+        assert out["skipped"] == ["fwd-dev/s18001", "fwd-dev/s18002"]
+        assert len(calls) == 1, calls
+
+    def test_only_the_missing_forward_is_started(self, tmp_db, monkeypatch):
+        import forward
+        self._seed([18001, 18003])
+        self._outer(monkeypatch)
+        started = []
+        monkeypatch.setattr(forward, "start_forward",
+                            lambda **k: (started.append(k["slice_port"]), (True, "ok"))[1])
+        out = forward.reconcile_all(self._desired([18001, 18003]))
+        assert started == [18003]
+        assert [x["service_id"] for x in out["started"]] == ["fwd-dev/s18003"]
+
+    def test_a_service_deleted_during_the_pass_is_not_started(self, tmp_db, monkeypatch):
+        import forward
+        self._outer(monkeypatch)
+        monkeypatch.setattr(forward, "start_forward",
+                            lambda **k: pytest.fail("started a deleted service's forward"))
+        out = forward.reconcile_all(self._desired([18003]))      # no such row
+        assert out == {"started": [], "skipped": [], "failed": []}
+
+    def test_an_unreadable_sshd_restarts_nothing(self, tmp_db, monkeypatch):
+        import forward
+        self._seed([18001])
+        self._outer(monkeypatch, returncode=255)
+        monkeypatch.setattr(forward, "start_forward",
+                            lambda **k: pytest.fail("restarted a forward it could not see"))
+        with pytest.raises(RuntimeError):
+            forward.reconcile_all(self._desired([18001]))
+
+
 class TestGatewayHostKey:
     KEY_ED = _ed25519_hostkey(b"\x55" * 32)
 
@@ -7704,6 +7781,38 @@ class TestFileScope(_Uploads):
             assert moved.status_code == 200, moved.text
             assert moved.json()["group_scope"] == "late-group"
             assert reader.get(f"/api/v1/files/{fid}").status_code == 200
+
+    def test_the_list_pages_and_the_totals_add_up(self, client, tmp_db):
+        """`GET /files` returned its newest 200 and ignored `offset`, so nobody
+        could total the files plane or reach an older file by listing. The page
+        counts rows the caller can see, and /files/stats totals them."""
+        bodies = [b"a" * 10, b"b" * 20, b"c" * 30, b"a" * 10]      # the last is a second name for the first blob
+        ids = [self._upload(client, body=b, name=f"f{i}.pdf").json()["id"] for i, b in enumerate(bodies)]
+        first = client.get("/api/v1/files?limit=3").json()
+        assert first["total"] == 4 and first["next_offset"] == 3 and len(first["files"]) == 3
+        rest = client.get("/api/v1/files?limit=3&offset=3").json()
+        assert rest["next_offset"] is None and len(rest["files"]) == 1
+        assert sorted(f["id"] for f in first["files"] + rest["files"]) == sorted(ids)
+        assert len(client.get("/api/v1/files").json()["files"]) == 4, "the default page changed"
+
+        st = client.get("/api/v1/files/stats")
+        assert st.status_code == 200, st.text       # not swallowed by /files/{file_id}
+        st = st.json()
+        assert (st["files"], st["bytes"], st["blobs"], st["stored_bytes"]) == (4, 70, 3, 60)
+        assert sum(o["bytes"] for o in st["by_owner"]) == 70
+        assert isinstance(st["volume_free_bytes"], int)
+
+        _create_group(client, "stats-group", "Stats Group")
+        app = _get_app()
+        with TestClient(app) as raw:
+            token, _uid = _invite_and_activate(client, raw, "stats-reader", ["group:stats-group"])
+            reader = AuthedClient(raw, token)
+            seen = reader.get("/api/v1/files/stats").json()
+            assert seen["files"] == 0 and "volume_free_bytes" not in seen
+            assert reader.get("/api/v1/files").json()["total"] == 0
+            assert client.patch(f"/api/v1/files/{ids[1]}", json={"group_scope": "stats-group"}).status_code == 200
+            seen = reader.get("/api/v1/files/stats").json()
+            assert (seen["files"], seen["bytes"]) == (1, 20)
 
     def test_rescoping_refuses_anything_but_the_group(self, client):
         """The name, type and sha are what was uploaded. A file needing a

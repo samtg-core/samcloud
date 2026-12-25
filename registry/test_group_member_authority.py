@@ -296,3 +296,23 @@ def test_missing_member_still_wakes_its_host_without_settling(client, hosts, loc
                if x['type'] == 'lease.group_changed' and x['data']['phase'] == 'uncertain']
     assert len(notices) == 1 and notices[0]['data']['lease_id'] == lease_id
     assert db.query_one('SELECT COUNT(*) n FROM lease_group_members WHERE release_receipt IS NOT NULL')['n'] == 0
+
+
+@pytest.mark.parametrize('timed', [False, True])
+def test_authority_uses_earliest_finite_member_or_no_deadline(client, hosts, local_reader, timed):
+    members = [{'resource_id': rid} for rid in hosts]
+    if timed:
+        members[-1]['max_total_s'] = 300
+    payload = {'request_key': 'optional-timers', 'members': members}
+    group = client.post(ROOT, json=payload).json()
+    db.init_db()
+    assert client.post(ROOT, json=payload).json()['id'] == group['id']
+    result = observed(local_reader, group)
+    assert result['authoritative'] is True
+    assert result['member']['lease']['expires_at'] is None
+    if timed:
+        assert result['authority_expires_at'] == group['members'][-1]['expires_at']
+        db.execute('UPDATE leases SET expires_at=NULL')
+        assert observed(local_reader, group)['authoritative'] is False
+    else:
+        assert result['authority_expires_at'] is None

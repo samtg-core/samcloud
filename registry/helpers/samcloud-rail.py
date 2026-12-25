@@ -73,7 +73,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-RAIL_VERSION = "3.19.0"   # A schedule firing is a turn that holds nothing (ticket 950).
+RAIL_VERSION = "3.21.0"   # Tasks come back after a compaction; a running holder is not told its siblings (tasks 2304, 2305).
 
 # ── config ───────────────────────────────────────────────────────────────────
 
@@ -203,6 +203,15 @@ DRY = _conf("RAIL_DRY", "") == "1"
 CLAUDE_STABLE = _conf("RAIL_CLAUDE_STABLE", str(HOME / ".local/samcloud/claude-stable/claude"))
 if CLAUDE_STABLE == "off":
     CLAUDE_STABLE = ""
+# What a Claude holder is told right after its context is compacted, above the
+# list of its open tasks (after_compact). The words are a setting; "off" sends
+# nothing.
+AFTER_COMPACT = _conf("RAIL_AFTER_COMPACT",
+                      "Your context was just compacted. Check your active tasks, make sure they are current, "
+                      "and continue on your current one. Close tasks when they are done, make new tasks, "
+                      "update docs, and inform the team as you progress.")
+if AFTER_COMPACT == "off":
+    AFTER_COMPACT = ""
 FAKE_INBOX = _conf("RAIL_FAKE_INBOX", "")        # test hook: path to a rows-JSON file
 # Harness-credential mint (task 594 finding): a setsid-detached holder cannot
 # use or refresh keychain OAuth ("OAuth session expired and could not be
@@ -304,11 +313,14 @@ def _row_ref(r: dict) -> str:
 
 
 _THREAD_INFO: dict = {}   # per-run cache of GET /threads/{id}
+_THREAD_UNREAD: set = set()   # keys whose read failed this run: nothing is known about them
 
 
 def _thread_info(key: str) -> dict:
     """The universal thread behind a `thread-<id>` key: root, state, title,
-    open_members. One GET per run; an unreadable thread reads as empty."""
+    open_members. One GET per run; an unreadable thread reads as empty. A 403
+    or 404 is the plane's answer; any other failure is no answer, and the key
+    is remembered in `_THREAD_UNREAD` so nothing is born on it this pass."""
     if key not in _THREAD_INFO:
         info = {}
         if key.startswith("thread-") and key[7:].isdigit():
@@ -316,6 +328,8 @@ def _thread_info(key: str) -> dict:
                 info = _api("GET", f"/threads/{key[7:]}") or {}
             except Exception as e:
                 log(f"{key}: thread read failed ({e})")
+                if getattr(e, "code", None) not in (403, 404):
+                    _THREAD_UNREAD.add(key)
         _THREAD_INFO[key] = info
     return _THREAD_INFO[key]
 
@@ -758,7 +772,7 @@ def start_tmux_holder(key: str, sid: str, prompt: str, resume: bool) -> None:
         # untrusted notification bodies — must never ride the command line.
         # argv carries only a content-free pointer; the payload stays in the
         # 0600 prompt file the session reads as its first act.
-        f"exec claude {' '.join(mode)} --model {shlex.quote(MODEL)} "
+        f"exec claude {' '.join(mode)} --model {shlex.quote(MODEL)} {shlex.join(_holder_settings())} "
         f"--add-dir {shlex.quote(str(TOKEN_PATH.parent))} {PERMISSION_ARGS} "
         f"\"Rail v3 wake: read {tdir / 'prompt.txt'} now and follow its "
         f"contents as your prompt for this turn.\"\n")
@@ -791,6 +805,64 @@ def deliver_tmux(key: str, text: str) -> None:
     _tmux("send-keys", "-t", target, "Enter")   # blind instant Enter misfires)
 
 
+def _holder_settings() -> list:
+    """`--settings` with the one hook a holder gets from the rail: after a
+    compaction Claude Code runs this file's `after-compact` and adds what it
+    prints to the context. Passed at launch, so it follows the served rail and
+    nothing is installed in the seat's own Claude settings, whose hooks still run."""
+    if not AFTER_COMPACT:
+        return []
+    conf = os.environ.get("SAMCLOUD_WAKE_CONF")
+    cmd = " ".join(([f"SAMCLOUD_WAKE_CONF={shlex.quote(conf)}"] if conf else [])
+                   + [shlex.quote(sys.executable), shlex.quote(str(Path(__file__).resolve())), "after-compact"])
+    return ["--settings", json.dumps({"hooks": {"SessionStart": [
+        {"matcher": "compact", "hooks": [{"type": "command", "command": cmd, "timeout": 60}]}]}})]
+
+
+def after_compact(sid: str) -> str:
+    """The seat's RAIL_AFTER_COMPACT words, then what the plane says is open:
+    this conversation's tasks by title, and how many the identity has
+    elsewhere. The tasks are read now, never recalled. A failed read says so
+    and names the call; it never stops the holder."""
+    if not AFTER_COMPACT:
+        return ""
+    key = next((k for k, e in load_registry().items() if e.get("sid") == sid), "")
+    tid = _thread_id_of(key)               # the entry's own `thread_id` is its binding row's id
+    lines = [AFTER_COMPACT]
+    if tid:
+        lines.append(f"You are on thread {tid}: GET {API}/threads/{tid}")
+    try:
+        me = _whoami()
+        here, elsewhere = [], 0
+        for status in ("in_progress", "todo"):
+            for t in _api("GET", f"/tasks?assignee={me}&status={status}&limit=500").get("tasks") or []:
+                if tid and t.get("thread_id") == tid:
+                    here.append(f"- task {t.get('id')} · {status.replace('_', ' ')} · {str(t.get('title') or '')[:160]}")
+                else:
+                    elsewhere += 1
+        lines.append("Your open tasks on this thread:" if here else "You have no open tasks on this thread.")
+        lines += here[:40]
+        if len(here) > 40:
+            lines.append(f"- and {len(here) - 40} more")
+        if elsewhere:
+            lines.append(f"Other open tasks of your identity, on other threads: {elsewhere}. "
+                         f"GET {API}/tasks?assignee={me}&status=in_progress")
+    except Exception as e:
+        lines.append(f"Your tasks could not be read ({type(e).__name__}): GET {API}/tasks?assignee=<you>&status=in_progress")
+    return "\n".join(lines)
+
+
+def after_compact_hook() -> None:
+    """Claude Code's SessionStart hook: the event on stdin, the context on stdout."""
+    try:
+        sid = json.load(sys.stdin).get("session_id") or ""
+    except Exception:
+        sid = os.environ.get("SAMCLOUD_SESSION_ID", "")
+    text = after_compact(sid)
+    if text:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))
+
+
 def _stream_command(sid: str, resume: bool, *, oneshot=False) -> list:
     mode = ["--resume" if resume else "--session-id", sid]
     if STREAM_CMD:
@@ -798,7 +870,7 @@ def _stream_command(sid: str, resume: bool, *, oneshot=False) -> list:
     output = ["--output-format", "json"] if oneshot else [
         "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
     return [claude_exe(), "-p", *output, *mode, "--model", MODEL,
-            "--add-dir", str(TOKEN_PATH.parent), *shlex.split(PERMISSION_ARGS)]
+            "--add-dir", str(TOKEN_PATH.parent), *_holder_settings(), *shlex.split(PERMISSION_ARGS)]
 
 
 def _release_command(sid: str) -> list:
@@ -1181,8 +1253,8 @@ def _held_by_surface(key: str):
     (the twin: doc 221, #679 09:24 UTC). When the surface disconnects the
     thread is simply unheld and the next message births a holder as usual."""
     plane, oid = _key_parts(key)
-    if plane is None:
-        return None
+    if plane is None and not key.startswith("thread-"):
+        return None                        # a thread key matches by id, root read or not
     live = {s.get("conversation_id") for s in _surfaces_self()
             if not s.get("ended") and s.get("conversation_id")}
     if not live:
@@ -1353,10 +1425,9 @@ def continue_prompt(key: str, rows: list, closing=None, home_key: str = None) ->
     close_prompt rendered two footers in one delivery)."""
     _note_reply_target(key, rows)
     body, _ = _digest(rows, tail=False)      # a running holder gets what was added, never the last few again (3.13.4)
+    # The sibling and inbox lines ride births, resumes and one-offs only: said
+    # again on every message they were 43% of one seat's text (2026-12-22).
     head = f"{len(rows)} messages on {thread_ref(key)}:\n\n" if len(rows) > 1 else ""
-    siblings = _siblings_line(rows)
-    if siblings:
-        head += siblings + "\n\n"
     tail = f"\n\n{_close_text(key, *closing)}" if closing else ""
     return f"{_conversation_sentence(home_key or key)}\n{head}{body}{tail}\n\n{_footer(key)}"
 
@@ -1636,7 +1707,15 @@ def post_binding(key: str, entry: dict, state: str, holder: str = None, **facts)
             resp = _api("POST", "/wake/threads", body, timeout=10) or {}
         except urllib.error.HTTPError as e:
             if e.code == 409:
-                raise ThreadHeld(e.read().decode("utf-8", "replace")[:300])
+                detail = e.read().decode("utf-8", "replace")[:300]
+                if state == "open":
+                    raise ThreadHeld(detail)
+                # Ending cannot make a twin. Another conversation of mine holds
+                # the object, so this one has no binding there to end. Raised,
+                # it escaped sweep() before the registry was saved, and every
+                # later pass died on the same entry (92 in a row, 2026-12-22).
+                log(f"{key}: binding {state} refused (409), ended here only: {detail[:160]}")
+                return None
             log(f"{key}: binding {state} failed (non-fatal): {e}")
             resp = {}
         except Exception as e:
@@ -1815,6 +1894,14 @@ def deliverable(key: str, rows: list, reg: dict, me: str) -> bool:
         if rows:
             log(f"{key}: held by a registered interactive surface ({surface[:8]}) — its feed delivers; no holder here")
         _SURFACE_HELD.add(key)             # the surface may go; these rows are judged again then
+        return False
+    if key.startswith("thread-"):
+        _thread_info(key)
+    if key in _THREAD_UNREAD and not (entry and holder_alive(entry)):
+        # Without the root no binding is posted, so the plane cannot refuse a
+        # twin: one was born this way on 2026-12-17. The rows stay undelivered
+        # and unmarked, and the next pass judges them again.
+        log(f"{key}: not born: the thread could not be read this pass; its rows wait")
         return False
     # An entry in `closing` whose process is gone is a closed thread NOW
     # (3.11.0, doc 246 D4): until this a peer's closing note landing between a
@@ -2630,7 +2717,11 @@ def sweep_bindings(reg: dict) -> list:
     return notes
 
 
-_LIMIT_RESET_RE = re.compile(r"resets\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(([^)]+)\)", re.I)
+# "resets 8am (tz)", and the weekly limit's "resets Dec 21 at 8am (tz)".
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+_LIMIT_RESET_RE = re.compile(
+    r"resets\s+(?:(?P<mon>" + "|".join(_MONTHS) + r")[a-z]*\s+(?P<day>\d{1,2}),?\s+(?:at\s+)?)?"
+    r"(?P<h>\d{1,2})(?::(?P<m>\d{2}))?\s*(?P<ap>am|pm)\s*\((?P<tz>[^)]+)\)", re.I)
 
 
 def _last_result(entry: dict):
@@ -2672,12 +2763,19 @@ def _limit_reset_at(res: dict, when: float):
     from datetime import datetime, timedelta
     try:
         from zoneinfo import ZoneInfo
-        tz = ZoneInfo(m.group(4).strip())
+        tz = ZoneInfo(m["tz"].strip())
     except Exception:
         return None
-    hour = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "pm" else 0)
-    minute = int(m.group(2) or 0)
+    hour = int(m["h"]) % 12 + (12 if m["ap"].lower() == "pm" else 0)
+    minute = int(m["m"] or 0)
     at = datetime.fromtimestamp(when, tz)
+    if m["mon"]:
+        month, day = _MONTHS.index(m["mon"].lower()) + 1, int(m["day"])
+        year = at.year + (1 if month < at.month else 0)    # written in December, resets in January
+        try:
+            return at.replace(year=year, month=month, day=day, hour=hour, minute=minute, second=0, microsecond=0)
+        except ValueError:
+            return None
     reset = at.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if reset <= at:
         reset += timedelta(days=1)
@@ -2815,7 +2913,7 @@ def main() -> None:
     for k in sorted(groups):
         if not deliverable(k, groups[k], reg, me):
             quiet.append(f"{k}({len(groups[k])})")
-            if k not in _SURFACE_HELD:         # judged once (3.11.0); a surface's rows wait for the surface
+            if k not in _SURFACE_HELD and k not in _THREAD_UNREAD:         # judged once (3.11.0); a surface's rows wait for the surface
                 quiet_marks[k] = max(quiet_marks.get(k, 0), max(int(r.get("id") or 0) for r in groups[k]))
             groups.pop(k)
         else:
@@ -2870,4 +2968,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["after-compact"]:
+        after_compact_hook()
+    else:
+        main()

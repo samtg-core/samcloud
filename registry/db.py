@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -296,6 +297,15 @@ def _migrate(conn):
     if 'model' not in {r['name'] for r in conn.execute('PRAGMA table_info(lease_groups)')}:
         conn.execute('ALTER TABLE lease_groups ADD COLUMN model TEXT')
         conn.commit()
+    # Version 0 includes all pre-upgrade rows AND inserts by an older
+    # writer during a downgrade. Preserve their implicit promotion and
+    # renewal rules. Never infer the contract from a null expiry alone.
+    if 'timing_version' not in lease_columns:
+        conn.execute("ALTER TABLE leases ADD COLUMN timing_version INTEGER NOT NULL DEFAULT 0")
+        conn.commit()
+    if 'timing_version' not in {r['name'] for r in conn.execute('PRAGMA table_info(lease_groups)')}:
+        conn.execute("ALTER TABLE lease_groups ADD COLUMN timing_version INTEGER NOT NULL DEFAULT 0")
+        conn.commit()
     if "model" not in lease_columns:
         conn.execute("ALTER TABLE leases ADD COLUMN model TEXT")
         conn.commit()
@@ -582,13 +592,44 @@ def transaction():
         conn.close()
 
 
-def query(sql: str, params: tuple = ()) -> list[dict]:
+_reader = threading.local()
+
+
+def _read_connection() -> sqlite3.Connection:
+    """This thread's connection for `query`, opened once and kept (#605).
+
+    Opening one costs about 1 ms, nearly all of it re-reading the schema, and a
+    single inbox or bindings read makes hundreds of queries. It is keyed on the
+    file as well as the path, so a restored database is opened afresh.
+    """
+    try:
+        st = os.stat(DB_PATH)
+        key = (str(DB_PATH), st.st_dev, st.st_ino)
+    except FileNotFoundError:
+        key = None
+    conn = getattr(_reader, "conn", None)
+    if conn is not None and key is not None and _reader.key == key:
+        return conn
+    if conn is not None:
+        _reader.conn = None
+        conn.close()
     conn = get_connection()
+    st = os.stat(DB_PATH)
+    _reader.key = (str(DB_PATH), st.st_dev, st.st_ino)
+    _reader.conn = conn
+    return conn
+
+
+def query(sql: str, params: tuple = ()) -> list[dict]:
+    conn = _read_connection()
     try:
         rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
     finally:
-        conn.close()
+        # `query` never commits. Closing the connection used to drop a write sent
+        # here by mistake; a kept one must not hold it, or its lock, open.
+        if conn.in_transaction:
+            conn.rollback()
 
 
 def query_one(sql: str, params: tuple = ()) -> dict | None:

@@ -136,12 +136,11 @@ def test_impossible_request_is_refused_not_queued(client, resource):
     assert db.query_one('SELECT COUNT(*) n FROM leases')['n'] == 0
 
 
-def test_legacy_over_bytes_request_still_queues_bounded_by_the_default_wait(client, resource):
+def test_shared_over_bytes_queues_without_an_implicit_deadline(client, resource):
     lease(client, resource, memory_mb=1000)
     waiter = lease(client, resource, memory_mb=500)
     assert waiter['status'] == 'queued' and waiter['queue_position'] == 1
-    until = datetime.fromisoformat(waiter['wait_until'])
-    assert timedelta(seconds=3500) < until - datetime.now(timezone.utc) <= timedelta(seconds=3600)
+    assert waiter['wait_until'] is None
 
 
 def test_time_passing_promotes_the_head(client, resource):
@@ -242,7 +241,7 @@ def test_exclusive_resource_queues_a_second_holder_and_promotes_it_exclusive(cli
     assert client.delete('/api/v1/leases/' + holder['lease_id']).json()['promoted'] == [waiter['lease_id']]
     got = row(waiter['lease_id'])
     assert got['status'] == 'active' and got['exclusive'] == 1
-    assert got['expires_at'] is not None     # a promoted mutex still gets the default TTL
+    assert got['expires_at'] is got['max_total_s'] is None
 
 
 def test_an_expired_holder_reads_expired_not_released_and_is_published(client, resource, monkeypatch):
@@ -359,9 +358,9 @@ def test_wait_is_a_strict_boolean_and_false_is_absent(client, resource):
     lease(client, resource, memory_mb=1000)
     assert client.post(resource + '/leases', json={'memory_mb': 500, 'wait': 'yes'}).status_code == 422
     assert client.post(resource + '/leases', json={'memory_mb': 500, 'wait': 1}).status_code == 422
-    # false is the same as not asking: a shared request over the bytes takes the legacy bounded wait.
+    # false is the same as not asking: a shared request over the bytes still queues without a deadline.
     legacy = lease(client, resource, memory_mb=500, wait=False)
-    assert legacy['status'] == 'queued' and legacy['wait_until'] is not None
+    assert legacy['status'] == 'queued' and legacy['wait_until'] is None
 
 
 def test_every_lease_event_names_its_service(client, resource, monkeypatch):
@@ -403,3 +402,80 @@ def test_model_follows_waiter_through_promotion_and_release(client, resource, mo
             if ident == second['lease_id']] == [
         ('lease.queued', 'example:lane-b'), ('lease.granted', 'example:lane-b'),
         ('lease.released', 'example:lane-b')]
+
+
+@pytest.mark.parametrize('queued', [False, True])
+@pytest.mark.parametrize('exclusive', [False, True])
+@pytest.mark.parametrize('terms,seconds', [
+    ({}, None), ({'ttl_seconds': 90}, 90), ({'max_total_s': 300}, 300),
+    ({'ttl_seconds': 90, 'max_total_s': 300}, 90),
+    ({'duration_s': 600, 'max_total_s': 300}, 300),
+])
+def test_opt_in_timing_survives_restart(client, resource, queued, exclusive, terms, seconds):
+    if queued:
+        holder = lease(client, resource, exclusive=True)
+    grant = lease(client, resource, memory_mb=650, exclusive=exclusive, wait=True, **terms)
+    lid = grant['lease_id']
+    assert grant['timing_version'] == client.get('/api/v1/').json()['endpoints']['leases']['request']['timing_version'] == 1
+    assert grant['ttl_s'] == terms.get('duration_s', terms.get('ttl_seconds'))
+    assert grant['max_total_s'] == terms.get('max_total_s')
+    if queued:
+        assert grant['status'] == 'queued' and grant['wait_until'] is None
+        db.init_db()
+        assert client.delete('/api/v1/leases/' + holder['lease_id']).json()['promoted'] == [lid]
+    db.init_db()
+    saved = row(lid)
+    assert saved['timing_version'] == 1 and saved['status'] == 'active'
+    assert saved['ttl_s'] == terms.get('duration_s', terms.get('ttl_seconds'))
+    assert saved['max_total_s'] == terms.get('max_total_s')
+    if seconds is None:
+        assert saved['expires_at'] is None
+        # A reap on read cannot give away capacity, even after a long tool gap.
+        db.execute("UPDATE leases SET granted_at='2001-01-01T00:00:00+00:00' WHERE id=?", (lid,))
+        another = lease(client, resource, wait=True, memory_mb=500)
+        assert another['status'] == 'queued'
+        r = client.post('/api/v1/leases/' + lid + '/renew', json={'ttl_seconds': 10}).json()
+        assert r['reason'] == 'indefinite' and r['max_total_s'] is None
+        assert row(lid)['expires_at'] is None
+        assert client.delete('/api/v1/leases/' + lid).json()['promoted'] == [another['lease_id']]
+    else:
+        assert (datetime.fromisoformat(saved['expires_at']) -
+                datetime.fromisoformat(saved['granted_at'])) == timedelta(seconds=seconds)
+
+
+def test_legacy_waiters_keep_their_promotion_terms(client, resource):
+    holder = lease(client, resource, exclusive=True)
+    mutex = lease(client, resource, wait=True, exclusive=True)
+    shared = lease(client, resource, wait=True, memory_mb=300)
+    db.execute("UPDATE leases SET timing_version=0, max_total_s=1800 WHERE status='queued'")
+    db.init_db()
+    client.delete('/api/v1/leases/' + holder['lease_id'])
+    after = row(mutex['lease_id'])
+    assert (datetime.fromisoformat(after['expires_at']) -
+            datetime.fromisoformat(after['granted_at'])) == timedelta(seconds=120)
+    client.delete('/api/v1/leases/' + mutex['lease_id'])
+    assert row(shared['lease_id'])['expires_at'] is None
+
+
+@pytest.mark.parametrize('field', ['duration_s', 'ttl_seconds', 'max_total_s'])
+def test_invalid_timing_does_not_silently_become_an_open_grant(client, resource, field):
+    for bad in (False, 0, -1, '30', 1.5, 2**31):
+        assert client.post(resource + '/leases', json={field: bad}).status_code == 422
+    assert db.query_one('SELECT COUNT(*) n FROM leases')['n'] == 0
+
+
+def test_heartbeat_keeps_same_slot_past_old_total_then_still_expires(client, resource):
+    grant = lease(client, resource, exclusive=True, ttl_seconds=120)
+    lid = grant['lease_id']
+    behind = lease(client, resource, wait=True, exclusive=True)
+    now = datetime.now(timezone.utc)
+    db.execute('UPDATE leases SET granted_at=?,expires_at=? WHERE id=?',
+               ((now - timedelta(hours=9)).isoformat(), (now + timedelta(seconds=30)).isoformat(), lid))
+    receipt = client.post('/api/v1/leases/' + lid + '/renew', json={'ttl_seconds': 120}).json()
+    assert receipt['lease_id'] == lid and receipt['reason'] == 'extended'
+    assert receipt['max_total_s'] is None and receipt['capped'] is False
+    assert row(behind['lease_id'])['status'] == 'queued'
+    backdate(lid)
+    client.get(resource)
+    assert row(lid)['status'] == 'expired'
+    assert row(behind['lease_id'])['status'] == 'active'

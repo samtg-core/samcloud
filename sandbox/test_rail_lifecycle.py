@@ -105,6 +105,14 @@ def result(kind):
         return {"type": "result", "subtype": "success", "is_error": True, "num_turns": 1,
                 "duration_ms": 0, "total_cost_usd": 0, "api_error_status": 429,
                 "result": f"You've hit your session limit · resets {hh} (Europe/Berlin)"}
+    if kind == "limit-dated":
+        import datetime as _dt
+        from zoneinfo import ZoneInfo as _Z
+        t = _dt.datetime.now(_Z("Europe/Berlin")) - _dt.timedelta(hours=1)
+        hh = t.strftime("%b ") + str(t.day) + " at " + t.strftime("%I%p").lstrip("0").lower()
+        return {"type": "result", "subtype": "success", "is_error": True, "num_turns": 1,
+                "duration_ms": 0, "total_cost_usd": 0, "api_error_status": 429,
+                "result": f"You've hit your weekly limit · resets {hh} (Europe/Berlin)"}
     if kind == "limit":
         return {"type": "result", "subtype": "success", "is_error": True, "num_turns": 1,
                 "duration_ms": 1345, "total_cost_usd": 0,
@@ -230,6 +238,8 @@ class StubRegistry:
                     return self._send(200, outer.thread_public(wt)) if wt else self._send(404, {"detail": "no thread"})
                 if p.startswith("/api/v1/threads/"):
                     wt = int(p.rsplit("/", 1)[1])
+                    if wt in getattr(outer, "broken_threads", set()):
+                        return self._send(502, {"detail": "bad gateway"})
                     return self._send(200, outer.thread_public(wt)) if wt in outer.work_threads else self._send(404, {"detail": "no thread"})
                 if p.startswith("/api/v1/tickets/"):
                     tid = int(p.rsplit("/", 1)[1])
@@ -1197,12 +1207,50 @@ def main():
         rc, out = rig.dispatch()
         check("and only once per reset", len(rig.deliveries("ticket-805")) == n_del + 1 and "re-kicked" not in out, out[-200:])
 
+        print("  [16b] the weekly limit names a date (task 2303)")
+        rig.reg.tickets[807] = {"status": "open", "assignee": "tester"}
+        rig.row(807, "ticket.mentioned", "@tester one for you", actor="peer")
+        rig.dispatch()
+        rig.mode("limit-dated")
+        rig.row(807, "ticket.commented", "this one lands on the weekly ceiling", actor="peer")
+        rig.dispatch()
+        time.sleep(1.0)
+        rig.mode("ok")
+        for f in _g.glob(str(rig.state / "threads" / "ticket-807" / "out-*.jsonl")):
+            os.utime(f, (time.time() - 7200, time.time() - 7200))
+        n_del = len(rig.deliveries("ticket-807"))
+        rig.row(806, "ticket.commented", "unrelated traffic again", actor="peer")
+        rc, out = rig.dispatch()
+        check("a dated reset re-kicks its holder too",
+              "ticket-807: re-kicked" in out and len(rig.deliveries("ticket-807")) == n_del + 1, out[-300:])
+
         rig.reg.tickets[804]["status"] = "resolved"
         rig.row(804, "ticket.updated", "", actor="peer", status="resolved")
         rc, out = rig.dispatch()
         check("a close on an object that IS closed now still wraps up",
               "This thread is done" in rig.deliveries("ticket-804")[-1]["text"]
               and rig.binding("ticket-804")["state"] in ("closing", "closed"), rig.deliveries("ticket-804")[-1]["text"][-200:])
+
+        print("  [16c] one refused close does not stop the pass (task 2301)")
+        rig.reg.tickets[808] = {"status": "open", "assignee": "tester"}
+        rig.row(808, "ticket.mentioned", "@tester", actor="peer")
+        rig.dispatch()
+        dead = json.loads((rig.state / "threads.json").read_text())["ticket-808"]["pid"]
+        os.kill(dead, 9)
+        time.sleep(1.5)                    # its launcher reports the exit first; the surface's binding is what remains
+        rig.reg.surfaces = [{"id": 10, "identity": "tester", "surface": "interactive", "ended": False,
+                             "conversation": "surface-808", "conversation_id": "surface-808"}]
+        rig.reg.threads[("ticket", 808)].update({"conversation_id": "surface-808", "holder": "conversation",
+                                                 "state": "open", "pid": None})
+        rig.reg.tickets[809] = {"status": "open", "assignee": "tester"}
+        rig.row(809, "ticket.mentioned", "@tester, other work", actor="peer")
+        rc, out = rig.dispatch()
+        check("the pass finishes and delivers other threads' rows",
+              rc == 0 and rig.verb(out, "ticket-809") == "wake", f"rc={rc} " + out[-300:])
+        check("the ended entry is saved as closed, and the surface keeps its binding",
+              json.loads((rig.state / "threads.json").read_text())["ticket-808"]["state"] == "closed"
+              and rig.reg.threads[("ticket", 808)]["conversation_id"] == "surface-808", out[-300:])
+        rig.reg.surfaces[0]["ended"] = True
 
         # ── doc 239: the universal thread ─────────────────────────────────────
         print("  [17] one thread, several members, ONE holder (3.10.0, doc 239)")
@@ -2022,6 +2070,21 @@ sys.exit(_rc)
               all(v["status"] == "released" for v in rig.reg.leases.values()),
               json.dumps(rig.reg.leases)[:300])
         (rig.t / "runtime-exit").write_text("0")
+
+        print("  [last] a thread that could not be read births nothing (task 2303)")
+        rig.mode("ok")
+        rig.reg.tickets[848] = {"status": "open", "assignee": "tester"}
+        rig.reg.declare_thread(488, "ticket:848", title="unreadable for one pass")
+        rig.reg.broken_threads = {488}
+        late = rig.row(848, "ticket.commented", "are you there?", actor="alice")
+        n = rig.spawn_count()
+        rc, out = rig.dispatch()
+        check("no holder is born and the row is not receipted",
+              rc == 0 and rig.spawn_count() == n and late["id"] not in rig.reg.delivered, out[-300:])
+        rig.reg.broken_threads = set()
+        rc, out = rig.dispatch()
+        check("the next readable pass delivers the same row",
+              rig.spawn_count() == n + 1 and late["id"] in rig.reg.delivered, out[-300:])
 
     finally:
         rig.cleanup()

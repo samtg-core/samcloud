@@ -150,7 +150,7 @@ Some actions: `device.register`, `device.activated`, `device.deleted`, `service.
 | POST | `/api/v1/init` | none | First-run admin setup `{username, password}`; works only while there are no users. Returns an admin token |
 | POST | `/api/v1/auth/login` | none | `{username, password}` → `{username, role, scopes, token, expires_in}`. Each login gets its own token, valid a week; long-lived tokens are untouched |
 | POST | `/api/v1/auth/logout` | that login's token | End this login. A long-lived token is not revoked here (`404`); use `regenerate-token` |
-| GET | `/api/v1/auth/verify` | any | Who the token is: `owner_id`, `username`, token type, scopes, groups with roles, `default_group`, and the operator's time. `?scope=` checks one scope |
+| GET | `/api/v1/auth/verify` | any | Who the token is: `owner_id`, `username`, token type, scopes, groups with roles, `default_group`, and the operator's time. `?scope=` checks one scope (403 without it); `group:<id>` passes for any role in that group |
 
 ## Users
 
@@ -781,11 +781,11 @@ A card is unread when its latest activity is newer than when you last read it, o
 | POST | `/api/v1/resources/{resource_id}/stats` | manager | Push live utilisation (every 15 s is the recommended rate) |
 | PATCH | `/api/v1/resources/{resource_id}` | manager | `status`, `specs`, `model`, `expiry_policy` (`free` or `hold`) |
 | DELETE | `/api/v1/resources/{resource_id}` | admin or its owner | Delete |
-| POST | `/api/v1/resources/{resource_id}/leases` | scoped | Request a lease: granted, queued (with `wait_s` or `wait: true`), or `409` with a `detail.code` |
+| POST | `/api/v1/resources/{resource_id}/leases` | scoped | Request capacity. `endpoints.leases.request.timing_version` in the index and `timing_version` on new receipts are `1`. Shared and exclusive leases last until release by default. Opt into a heartbeat with `ttl_seconds` or a deadline from grant with `max_total_s`, or set both. Queue with `wait: true` or `wait_s` |
 | GET | `/api/v1/leases` | scoped | Leases on your resources (no bearer: empty). `?resource_id`, `?service_id`, `?status` |
 | GET | `/api/v1/leases/{lease_id}` | scoped | One lease, with its queue position while it waits |
 | GET | `/api/v1/leases/{lease_id}/wait` | scoped | Long-poll a queued lease (`?timeout_s`, at most 120). At most 8 open per caller and 64 in all; beyond is `429` with `Retry-After` |
-| POST | `/api/v1/leases/{lease_id}/renew` | the holder, or admin | `{ttl_seconds}`: extend in place, up to the lease's ceiling |
+| POST | `/api/v1/leases/{lease_id}/renew` | the holder, or admin | `{ttl_seconds}` extends in place up to any requested total. Open grants return `indefinite` |
 | POST | `/api/v1/leases/{lease_id}/rollover` | the holder, or admin, and the resource's manager | `{key, ttl_seconds}`: atomically replace a finite shared allocation |
 | DELETE | `/api/v1/leases/{lease_id}` | the holder, or admin | Release; on a `hold` resource, settle an expired holder. Promotes the waiters that now fit |
 
@@ -795,7 +795,7 @@ A card is unread when its latest activity is newer than when you last read it, o
 
 | Method | Path | Who | What |
 |---|---|---|---|
-| POST | `/api/v1/lease-groups` | sees every member | `{request_key, members:[{resource_id, ttl_seconds, memory_mb?, service_id?, max_total_s?}]}`: persist one immutable group, then acquire through ordinary queues |
+| POST | `/api/v1/lease-groups` | sees every member | `{request_key, members:[{resource_id, ttl_seconds?, memory_mb?, service_id?, max_total_s?}]}`: persist one immutable group, then acquire through ordinary queues |
 | GET | `/api/v1/lease-groups/{group_id}` | owner, admin or sees every member | Current phase, generation, bindings and exact receipts; never acquires a new member |
 | GET | `/api/v1/lease-groups/{group_id}/events` | same readers | Durable transitions, `?after=0&limit=100` (limit 1–500) |
 | POST | `/api/v1/lease-groups/{group_id}/advance` | owner/admin, sees every member | `{generation}`: continue FIFO group acquisition |

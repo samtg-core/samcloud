@@ -1,4 +1,4 @@
-# SUBSCRIBE_VERSION: 2.13.0
+# SUBSCRIBE_VERSION: 2.14.0
 # samcloud-subscribe — the interactive session's inbound edge (rail 3.10).
 #
 # A headless holder is written into: the rail puts one thread's messages in its
@@ -56,7 +56,7 @@ import urllib.request
 
 # Single source of truth — keep the header stamp above in sync (it is the
 # grep-able fleet convention; this constant is what the banner prints).
-SUBSCRIBE_VERSION = "2.13.0"
+SUBSCRIBE_VERSION = "2.14.0"
 
 _served = "__API__"
 API = os.environ.get("SAMCLOUD_API") or (_served if _served.endswith("/api/v1") else "")
@@ -469,14 +469,15 @@ while True:
         if row is None:
             latest = _obj(newest)
             head = f"Shared conversation — {ref}" + (f" · latest on {latest}: {title}" if title else "") + "\n"
+            # said once, when the conversation meets the thread; not on every message
+            if newest.get("siblings_text"):
+                head += newest["siblings_text"] + "\n"
+            if newest.get("pending_inbox_text"):
+                head += newest["pending_inbox_text"] + "\n"
         elif len(grp) > 1:
             head = f"{len(grp)} messages on {ref}:\n"
         else:
             head = ""
-        if newest.get("siblings_text"):
-            head += newest["siblings_text"] + "\n"
-        if newest.get("pending_inbox_text"):
-            head += newest["pending_inbox_text"] + "\n"
         where = _obj(newest) or (root if root else "")
         if not where and not key.startswith("thread-"):
             plane, _, oid = key.partition("-")

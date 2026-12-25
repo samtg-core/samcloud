@@ -327,7 +327,7 @@ def test_schema_upgrade_is_repeatable_and_preserves_existing_leases(client, host
     assert group['members'][0]['status'] == 'queued'
 
 
-@pytest.mark.parametrize('bad', [None, 0, -1, True, '600', 21601])
+@pytest.mark.parametrize('bad', [0, -1, True, '600', 2**31, 1.5])
 def test_invalid_member_lifetime_never_creates_partial_work(client, hosts, bad):
     payload = intent(hosts)
     payload['members'][-1]['ttl_seconds'] = bad
@@ -358,3 +358,28 @@ def test_model_labels_all_members_without_changing_pinned_group_intent(client, h
     replay = client.post(ROOT, json=request).json()
     assert replay['id'] == result['id']
     assert replay['intent_sha256'] == result['intent_sha256']
+
+
+def test_partly_acquired_group_keeps_legacy_terms_through_migration(client, hosts):
+    # Reconstruct an old on-disk database in the temporary test fixture.
+    # Only its first lease exists. Later members must use the same rules.
+    blocker = ordinary(client, hosts[0], ttl_seconds=600)
+    group = create(client, hosts)
+    assert [m['status'] for m in group['members']] == ['queued', 'not_requested', 'not_requested']
+    db.execute('UPDATE leases SET max_total_s=1800')
+    db.execute('ALTER TABLE leases DROP COLUMN timing_version')
+    db.execute('ALTER TABLE lease_groups DROP COLUMN timing_version')
+    db.init_db()
+    db.init_db()
+    client.delete('/api/v1/leases/' + blocker['lease_id'])
+    advanced = command(client, group, 'advance').json()
+    assert advanced['phase'] == 'admitted'
+    for member in advanced['members']:
+        saved = db.query_one('SELECT * FROM leases WHERE id=?', (member['lease_id'],))
+        assert saved['timing_version'] == 0
+        assert saved['ttl_s'] == 600 and saved['max_total_s'] == 1800
+    assert drain(client, advanced)['phase'] == 'released'
+    fresh = create(client, hosts, 'later')
+    for member in fresh['members']:
+        saved = db.query_one('SELECT * FROM leases WHERE id=?', (member['lease_id'],))
+        assert saved['timing_version'] == 1 and saved['max_total_s'] is None

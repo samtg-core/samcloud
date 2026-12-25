@@ -241,6 +241,8 @@ The module checks whether a forward is listening by reading `/proc/net/tcp` insi
 
 Forwards die when the sshd container restarts, and reverse tunnels reconnect on their own schedule. The registry reconciles forwards in the background: after start it waits for sshd, then every `FORWARD_RECONCILE_INTERVAL` seconds (default 120) it restarts any service forward that is not listening. It logs only when the set of started or failed forwards changes.
 
+A pass runs in a worker thread, so requests are answered while it works. It reads sshd's listening ports once, then starts only the missing forwards whose service still exists. If the ports cannot be read, the pass ends and the next one tries again.
+
 To re-push everything at once:
 
 ```bash

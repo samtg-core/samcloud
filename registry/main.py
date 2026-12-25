@@ -162,7 +162,7 @@ import re as _re
 
 import db
 from lease_rollover import RolloverRequest, rollover as rollover_residency
-from lease_admission import reserve as reserve_lease
+from lease_admission import MAX_SECONDS, reserve as reserve_lease
 from lease_admission import (release as release_lease_rows, reap_and_promote as reap_leases,
                              queue_view as lease_queue_view, unsettled_view as lease_unsettled_view,
                              UNSETTLED as LEASE_UNSETTLED)
@@ -601,6 +601,39 @@ def require_owner_or_admin(resource_id: str, auth: AuthContext = Depends(get_aut
 
 # --- Lifespan ---
 
+def _sshd_reachable(sshd_host: str) -> bool:
+    """One readiness probe of the sshd container. Blocking: call it in a thread."""
+    try:
+        socket.gethostbyname(sshd_host)
+        # Same container forward.py talks to, so it verifies against the same
+        # anchor — the sshd-keys volume (#822).
+        probe = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
+             *forward.probe_hostkey_args(),
+             "-o", "IdentitiesOnly=yes",
+             "-i", os.environ.get("FORWARD_SSH_KEY", "/data/keys/gateway"),
+             f"{os.environ.get('FORWARD_SSH_USER', 'samcloud')}@{sshd_host}",
+             "true"],
+            capture_output=True, timeout=5,
+        )
+        return probe.returncode == 0
+    except (socket.gaierror, subprocess.TimeoutExpired):
+        return False
+
+
+def _reconcile_forwards_pass() -> dict | None:
+    """One forward-reconcile pass; None when no service has a forward. Blocking."""
+    rows = db.query("""
+        SELECT s.id AS service_id, s.port AS service_port, s.slice_port,
+               d.tunnel_port, d.outbound_ssh_user AS device_ssh_user
+        FROM services s
+        JOIN devices d ON d.id = s.device_id
+        WHERE s.slice_port IS NOT NULL
+          AND d.tunnel_port IS NOT NULL
+    """)
+    return forward.reconcile_all(rows) if rows else None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init_db()
@@ -648,31 +681,16 @@ async def lifespan(app: FastAPI):
         sshd_host = os.environ.get("FORWARD_SSH_HOST", "localhost")
         # Wait up to 5 minutes for sshd to become reachable.
         for _ in range(150):
-            try:
-                socket.gethostbyname(sshd_host)
-                # Readiness probe for the same container forward.py talks to, so it
-                # verifies against the same anchor — the sshd-keys volume (#822).
-                probe = subprocess.run(
-                    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
-                     *forward.probe_hostkey_args(),
-                     "-o", "IdentitiesOnly=yes",
-                     "-i", os.environ.get("FORWARD_SSH_KEY", "/data/keys/gateway"),
-                     f"{os.environ.get('FORWARD_SSH_USER', 'samcloud')}@{sshd_host}",
-                     "true"],
-                    capture_output=True, timeout=5,
-                )
-                if probe.returncode == 0:
-                    break
-            except (socket.gaierror, subprocess.TimeoutExpired):
-                pass
+            if await asyncio.to_thread(_sshd_reachable, sshd_host):
+                break
             await asyncio.sleep(2)
         else:
             print("[registry] sshd never became reachable; skipping forward reconcile")
             return
 
-        # Periodic reconcile loop. reconcile_all() skips forwards already
-        # listening, so steady state is cheap (down-tunnel services fail fast
-        # with connection-refused, not a timeout). Stay quiet unless the
+        # Periodic reconcile loop. The pass runs ssh and sleeps, so it goes to a
+        # worker thread: on the event loop it stopped every request until it
+        # finished, about 10 s of each 128 with 29 forwards (#605). Quiet unless the
         # started/failed set changes, so a permanently-offline edge doesn't
         # spam the log every cycle.
         interval = int(os.environ.get("FORWARD_RECONCILE_INTERVAL", "120"))
@@ -680,16 +698,8 @@ async def lifespan(app: FastAPI):
         first = True
         while True:
             try:
-                rows = db.query("""
-                    SELECT s.id AS service_id, s.port AS service_port, s.slice_port,
-                           d.tunnel_port, d.outbound_ssh_user AS device_ssh_user
-                    FROM services s
-                    JOIN devices d ON d.id = s.device_id
-                    WHERE s.slice_port IS NOT NULL
-                      AND d.tunnel_port IS NOT NULL
-                """)
-                if rows:
-                    summary = forward.reconcile_all([dict(r) for r in rows])
+                summary = await asyncio.to_thread(_reconcile_forwards_pass)
+                if summary:
                     sig = (
                         tuple(sorted(x["service_id"] for x in summary["started"])),
                         tuple(sorted(x["service_id"] for x in summary["failed"])),
@@ -735,6 +745,10 @@ async def lifespan(app: FastAPI):
         interval = int(os.environ.get("TASK_SCHEDULER_INTERVAL", "30"))
         await asyncio.sleep(15)
         while True:
+            try:
+                _ring_resumed_deliveries()
+            except Exception as e:
+                print(f"[registry] delivery wake error (non-fatal): {e}")
             try:
                 n = _run_task_scheduler_pass()
                 if n:
@@ -1064,20 +1078,17 @@ class LeaseRequest(StrictModel):
     memory_mb: Optional[int] = Field(default=None, strict=True, ge=0)
     exclusive: bool = False
     priority: str = "normal"
-    duration_s: Optional[int] = None        # null = indefinite
-    ttl_seconds: Optional[int] = None       # alias for duration_s; either works
-    # Two numbers with different jobs (#827). ttl_seconds says "how long before you
-    # should assume I died"; max_total_s says "the longest I could legitimately need
-    # this". Renewal extends within the second and never past it, so a short TTL buys
-    # liveness without capping honest work. Defaults to max(LEASE_MAX_TOTAL_S,
-    # effective ttl), which is what every caller that names only a TTL gets.
-    max_total_s: Optional[int] = None
+    # No timing obligation unless requested. An explicit TTL is renewable.
+    # An explicit total runs from grant and cannot be extended by renewal.
+    duration_s: Optional[int] = Field(default=None, strict=True, gt=0, le=MAX_SECONDS)
+    ttl_seconds: Optional[int] = Field(default=None, strict=True, gt=0, le=MAX_SECONDS)
+    max_total_s: Optional[int] = Field(default=None, strict=True, gt=0, le=MAX_SECONDS)
     # The queue (0.12.98). With wait_s, a request the resource cannot grant now is
     # queued for that many seconds and promoted in order when the bytes free; the
     # response says `queued` and the position. Without it the refusal is a 409 as
     # before — except a shared request over the bytes, which queued before this
-    # field existed and still does, bounded by the registry default wait.
-    wait_s: Optional[int] = Field(default=None, strict=True, ge=0)
+    # field existed and still does, without a deadline unless requested.
+    wait_s: Optional[int] = Field(default=None, strict=True, ge=0, le=MAX_SECONDS)
     # No deadline: no layer defaults to a timeout.
     # `wait: true` without `wait_s` queues the request with no `wait_until`: the row
     # leaves the queue by promotion or by its holder's DELETE, never by the clock. With
@@ -1090,20 +1101,15 @@ class LeaseRequest(StrictModel):
 
 
 class LeaseRenew(StrictModel):
-    # REQUIRED on purpose. Defaulting it would have to mean either the exclusive
-    # default (silently shortening a lease whose holder omitted the field) or the
-    # span the lease was granted with, which is lost after the first renewal
-    # unless it is stored. A holder restating what it wants infers nothing (#827).
-    ttl_seconds: int
+    ttl_seconds: int = Field(strict=True, gt=0, le=MAX_SECONDS)
 
 
 class LeaseGroupMember(StrictModel):
     resource_id: str = Field(min_length=1, max_length=256)
     service_id: Optional[str] = None
     memory_mb: Optional[int] = Field(default=None, strict=True, ge=0)
-    # Explicit renewable member lifetime. No group or assembly deadline.
-    ttl_seconds: int = Field(strict=True, gt=0)
-    max_total_s: Optional[int] = Field(default=None, strict=True, gt=0)
+    ttl_seconds: Optional[int] = Field(default=None, strict=True, gt=0, le=MAX_SECONDS)
+    max_total_s: Optional[int] = Field(default=None, strict=True, gt=0, le=MAX_SECONDS)
 
 
 class LeaseGroupRequest(StrictModel):
@@ -4116,6 +4122,8 @@ def _event_for_conversation(auth: AuthContext, event, conv: str) -> bool:
     changing the shape of a feed. Watching somebody else's scope is a
     deliberate act with its own view, not something that leaks into your own.
     """
+    if event.type == "delivery.resumed":
+        return event.target == f"user:{_user_id_of(auth)}"
     me = auth.identity()
     kind, _, oid = (event.target or "").partition(":")
     if kind in _THREAD_PLANES and oid.isdigit():
@@ -4146,9 +4154,11 @@ def _can_see_event(auth: AuthContext, event) -> bool:
     Account and compute events follow their user/device, including tombstones.
     Other event kinds retain their explicit global/scoped semantics.
     """
+    target = event.target or ""
+    if event.type == "delivery.resumed":
+        return target == f"user:{_user_id_of(auth)}"
     if auth.is_admin():
         return True
-    target = event.target or ""
     if target.startswith("ticket:"):
         try:
             ticket = db.query_one("SELECT * FROM tickets WHERE id = ?",
@@ -7488,6 +7498,17 @@ def _notification_row(r: dict) -> dict:
     return out
 
 
+def _json_response(content) -> Response:
+    """Encode a large body here, in the endpoint's worker thread (#605).
+
+    FastAPI encodes a returned dict on the event loop. An inbox page can pass
+    2 MB, and every other request waits while it is encoded. Only for content
+    that is already plain JSON types, which database rows are.
+    """
+    return Response(json.dumps(content, ensure_ascii=False, separators=(",", ":")),
+                    media_type="application/json")
+
+
 def _delivery_rows(rows: list, me: str, conversation: Optional[str] = None) -> list:
     """Read-time delivery context shared by polling, rail and channel consumers.
 
@@ -7496,17 +7517,18 @@ def _delivery_rows(rows: list, me: str, conversation: Optional[str] = None) -> l
     """
     if not rows:
         return []
-    # A snapshot, not a park diagnosis: no plane-owned dispatch-park state exists.
+    # Pending work excludes deliberately paused rows even in a sibling thread.
     # Exclude this batch so the hint names work not already in this delivery.
     ids = [r["id"] for r in rows]
     pending_where = ("recipient = ? AND read = 0 AND delivered_to IS NULL "
                      "AND event_type != 'doc.published' AND id NOT IN (" +
                      ",".join("?" for _ in ids) + ")")
+    pending_where += _DELIVERY_READY
     pending_args = (me, *ids)
     pending = db.query_one("SELECT COUNT(*) AS count, MIN(created_at) AS since "
-                           "FROM notifications WHERE " + pending_where, pending_args)
+                           "FROM notifications n WHERE " + pending_where, pending_args)
     pending_refs = []
-    for n in db.query("SELECT * FROM notifications WHERE " + pending_where + " ORDER BY id LIMIT 6",
+    for n in db.query("SELECT * FROM notifications n WHERE " + pending_where + " ORDER BY id LIMIT 6",
                       pending_args):
         p = _notification_row(n).get("payload") or {}
         kind = next((k for k in _THREAD_TABLES if n.get(k + "_id") is not None), None)
@@ -7775,9 +7797,144 @@ def _conversation_scope_clause(for_conversation: Optional[str], me: str,
             (conv, _session_fp(conv), _session_fp(conv)))
 
 
+# Apply to delivery reads only. The ordinary inbox remains the audit view.
+# Evaluate time inside each query, including every watch settle re-read.
+_DELIVERY_THREAD = """COALESCE(n.thread_id,
+        (SELECT thread_id FROM tickets WHERE id=n.ticket_id),
+        (SELECT thread_id FROM docs WHERE id=n.doc_id),
+        (SELECT thread_id FROM tasks WHERE id=n.task_id))"""
+_DELIVERY_READY = f"""
+AND NOT EXISTS (
+    SELECT 1 FROM delivery_pauses p WHERE p.recipient=n.recipient
+    AND p.thread_id IN (0, {_DELIVERY_THREAD})
+    AND p.until_s > CAST(strftime('%s','now') AS INTEGER)
+) """
+
+
+_INBOX_PAGE_SIZE = 50
+_RAIL_EVENT = "AND n.event_type != 'doc.published' "
+_CATCHUP_ROWS = "n.recipient=? AND n.read=0 AND n.delivered_to IS NULL " + _RAIL_EVENT + _DELIVERY_READY
+
+
+class DeliveryPause(StrictModel):
+    thread_id: Optional[int] = Field(default=None, strict=True, gt=0, le=2**63-1)
+    all_threads: bool = Field(default=False, strict=True)
+    minutes: int = Field(strict=True, ge=1, le=1440)
+
+    @model_validator(mode="after")
+    def one_target(self):
+        if self.all_threads == (self.thread_id is not None):
+            raise ValueError("set one thread_id or explicitly select all_threads")
+        return self
+
+
+def _ring_resumed_deliveries(*, from_worker=False):
+    # If the process exits before emitting, the next scheduler pass retries.
+    # A repeated event is only an inbox read, never a synthetic notification.
+    rows = db.query("""SELECT p.id,p.recipient,u.id AS uid FROM delivery_pauses p
+                       JOIN users u ON u.username=p.recipient
+                       WHERE p.until_s <= CAST(strftime('%s','now') AS INTEGER)""")
+    for row in rows:
+        # The stock rail reads 50 newest rows once per signal. Freeze a
+        # high-water mark before signalling so later arrivals cannot make a
+        # draining inbox look stuck. Never use this as a delivery receipt.
+        with db.transaction() as conn:
+            conn.execute(f"""INSERT INTO delivery_catchups(recipient,through_id,remaining)
+                SELECT n.recipient,max(n.id),count(*) FROM notifications n
+                WHERE {_CATCHUP_ROWS}
+                GROUP BY n.recipient HAVING count(*)>{_INBOX_PAGE_SIZE}
+                ON CONFLICT(recipient) DO UPDATE SET through_id=excluded.through_id,
+                    remaining=excluded.remaining""", (row["recipient"],))
+        target = f"user:{row['uid']}"
+        def announce(target=target):
+            event_bus.emit("delivery.resumed", target, {}, scope=target)
+        if from_worker:
+            # FastAPI runs the synchronous DELETE in an AnyIO worker. Only
+            # the serving loop may wake an asyncio.Queue subscriber. Wait for
+            # emission before deleting the retry marker, even on disconnect.
+            from anyio import from_thread
+            from_thread.run_sync(announce)
+        else:
+            announce()
+        db.execute("DELETE FROM delivery_pauses WHERE id=?", (row["id"],))
+    if not from_worker:
+        _advance_delivery_catchups()
+
+
+def _advance_delivery_catchups():
+    # Scheduler only. At most one extra signal per recipient per pass, only
+    # after observed progress. Quiet rows cannot cause a retry storm.
+    for watch in db.query("""SELECT c.*,u.id AS uid FROM delivery_catchups c
+                             JOIN users u ON u.username=c.recipient"""):
+        who,top,old=watch["recipient"],watch["through_id"],watch["remaining"]
+        left=db.query_one(f"""SELECT count(*) AS n FROM notifications n
+            WHERE {_CATCHUP_ROWS} AND n.id<=?""",(who,top))["n"]
+        if left>=old:
+            continue
+        if not left:
+            db.execute("DELETE FROM delivery_catchups WHERE recipient=? AND through_id=? AND remaining=?",
+                       (who,top,old))
+            continue
+        target=f"user:{watch['uid']}"
+        event_bus.emit("delivery.resumed",target,{},scope=target)
+        db.execute("""UPDATE delivery_catchups SET remaining=?
+            WHERE recipient=? AND through_id=? AND remaining=?""",(left,who,top,old))
+
+
+@app.post("/api/v1/agents/{username}/delivery-pauses")
+def pause_delivery(username: str, req: DeliveryPause, auth: AuthContext = Depends(require_admin)):
+    """Hold fresh delivery reads. Previously fetched work may still arrive."""
+    recipient = db.query_one("SELECT id FROM users WHERE username=?", (username,))
+    if not recipient:
+        raise HTTPException(404, "Unknown recipient")
+    if auth.identity() == username or _user_id_of(auth) == recipient["id"]:
+        raise HTTPException(409, "Keep your operator inbox open. Use a different administrator.")
+    if req.thread_id and not _thread_root(req.thread_id):
+        raise HTTPException(404, "Unknown thread")
+    key = secrets.token_hex(16)
+    actor = auth.identity()
+    until = int(time.time()) + req.minutes * 60
+    with db.transaction() as conn:
+        written = conn.execute("""INSERT INTO delivery_pauses(id,recipient,thread_id,until_s,actor)
+            VALUES(?,?,?,?,?) ON CONFLICT(recipient,thread_id) DO NOTHING""",
+            (key, username, req.thread_id or 0, until, actor))
+        if not written.rowcount:
+            raise HTTPException(409, "Pause exists or resume pending. Check status.")
+        db.audit(actor, "delivery.pause", username,
+                 dict(id=key, thread_id=req.thread_id, until_s=until), conn=conn)
+    return dict(id=key, recipient=username, thread_id=req.thread_id, until_s=until,
+                state="paused", drained=None)
+
+
+@app.get("/api/v1/agents/{username}/delivery-pauses")
+def delivery_pauses(username: str, auth: AuthContext = Depends(require_admin)):
+    """List holds, including expired ones awaiting a wake. Never imply client quiescence."""
+    rows = db.query(f"""SELECT p.id,p.actor,NULLIF(p.thread_id,0) AS thread_id,p.until_s,
+                     (SELECT count(*) FROM notifications n WHERE n.recipient=p.recipient
+                      AND (p.thread_id=0 OR p.thread_id={_DELIVERY_THREAD})
+                      AND n.read=0 AND n.delivered_to IS NULL) AS unread_undelivered
+                     FROM delivery_pauses p WHERE recipient=? ORDER BY p.thread_id""", (username,))
+    for row in rows:
+        row["state"] = "paused" if row["until_s"] > time.time() else "resume_pending"
+    return dict(recipient=username, pauses=rows, drained=None)
+
+
+@app.delete("/api/v1/agents/{username}/delivery-pauses/{pause_id}")
+def resume_delivery(username: str, pause_id: str, auth: AuthContext = Depends(require_admin)):
+    """Release only the specified hold. Overlapping holds still apply."""
+    actor = auth.identity()
+    with db.transaction() as conn:
+        updated = conn.execute("""UPDATE delivery_pauses SET until_s=0
+                                  WHERE recipient=? AND id=? AND until_s>0""", (username, pause_id))
+        if updated.rowcount:
+            db.audit(actor, "delivery.resume", username, dict(id=pause_id), conn=conn)
+    _ring_resumed_deliveries(from_worker=True)
+    return dict(id=pause_id, released=bool(updated.rowcount))
+
+
 @app.get("/api/v1/notifications")
 def list_notifications(request: Request,
-                       unread: bool = True, limit: int = 50,
+                       unread: bool = True, limit: int = _INBOX_PAGE_SIZE,
                        unclaimed: bool = False, ticket_id: int = None,
                        thread: str = None, lane_scope: str = None,
                        undelivered: bool = False, for_conversation: str = None,
@@ -7836,10 +7993,12 @@ def list_notifications(request: Request,
     conv_clause, conv_params = _conversation_scope_clause(for_conversation, me)
     tid_clause += conv_clause
     tid_params += conv_params
+    if delivery or undelivered or unclaimed or for_conversation:
+        tid_clause += _DELIVERY_READY
     if delivery:
         # Filter before LIMIT: an old publish backlog must not hide real work.
         # The ordinary inbox remains the complete audit view.
-        tid_clause += "AND n.event_type != 'doc.published' "
+        tid_clause += _RAIL_EVENT
     if undelivered:
         # doc 174: delivered means delivered — a row the rail wrote into a
         # conversation is never offered again, to anyone. (An earlier draft
@@ -7876,10 +8035,11 @@ def list_notifications(request: Request,
         rows = db.query(f"SELECT * FROM notifications n WHERE {where} {tid_clause}"
                         "ORDER BY n.id DESC LIMIT ?",
                         (me,) + tid_params + (max(1, min(limit, 200)),))
-    return {"notifications": _annotate_claims(_delivery_rows(rows, me, for_conversation), me),
-            "hint": ("Reply on a ticket: POST /api/v1/tickets/{ticket_id}/comments "
-                     "(or sc-say). Ack is optional bookkeeping: POST "
-                     "/api/v1/notifications/ack {\"ids\": [...]}.")}
+    return _json_response({
+        "notifications": _annotate_claims(_delivery_rows(rows, me, for_conversation), me),
+        "hint": ("Reply on a ticket: POST /api/v1/tickets/{ticket_id}/comments "
+                 "(or sc-say). Ack is optional bookkeeping: POST "
+                 "/api/v1/notifications/ack {\"ids\": [...]}.")})
 
 
 @app.post("/api/v1/notifications/ack")
@@ -8130,7 +8290,7 @@ async def _watch_loop(timeout, thread, lane_scope, settle, for_conversation,
         # receipts what it prints, so the filter that keeps a holder from being
         # re-fed is the one that keeps a human session from being re-fed.
         deliv_clause = "AND n.delivered_to IS NULL " if undelivered else ""
-        scope_clause = th_clause + lane_clause + conv_clause + deliv_clause
+        scope_clause = th_clause + lane_clause + conv_clause + deliv_clause + _DELIVERY_READY
         scope_params = th_params + lane_params + conv_params
         rows = db.query("SELECT n.* FROM notifications n WHERE n.recipient = ? "
                         "AND n.read = 0 "
@@ -9447,10 +9607,10 @@ def list_threads(all: bool = False, thread: Optional[str] = None,
     if all:
         rows = db.query("SELECT * FROM threads WHERE 1 = 1" + st_clause
                         + " ORDER BY updated_at DESC", st_params)
-        return {"scope": "fleet", "threads": [_thread_row_public(r, None) for r in rows]}
+        return _json_response({"scope": "fleet", "threads": [_thread_row_public(r, None) for r in rows]})
     rows = db.query("SELECT * FROM threads WHERE identity = ?" + st_clause
                     + " ORDER BY updated_at DESC", (me,) + st_params)
-    return {"scope": "self", "threads": [_thread_row_public(r, me) for r in rows]}
+    return _json_response({"scope": "self", "threads": [_thread_row_public(r, me) for r in rows]})
 
 
 @app.patch("/api/v1/wake/threads/{thread_id}")
@@ -9615,7 +9775,10 @@ def api_index():
                 "watchers": {"method": "GET", "path": "/api/v1/tickets/{id}/watchers", "auth": "any"},
             },
             "notifications": {
-"list": {"method": "GET", "path": "/api/v1/notifications", "auth": "any", "description": "Record introductions carry read_object; pending_inbox/pending_inbox_text describe other undelivered identity-wide events, not a park diagnosis; sibling bindings are attached as siblings/siblings_text (registered state, not liveness). ?delivery=true excludes legacy doc.published before pagination; the default inbox retains them. Comment payloads carry actor_session and actor_home_thread_id; same-identity sibling rows also pin recipient_session. Your durable inbox (?unread=true default; ?ticket_id=N to filter one thread, pair with ?unread=false for audit queries; ?undelivered=true = rows the rail has never delivered — rail 3.9's predicate, doc 174; ?for_conversation=<id> = only what is DELIVERED to that conversation — the threads it is on (0.12.69; a mention or assignment on a thread none of your conversations is on is a cold wake for the rail, never pushed into a live session)"},
+                "pause": {"method": "POST", "path": "/api/v1/agents/{username}/delivery-pauses", "auth": "admin", "description": "Hold new delivery reads for one thread_id or all_threads=true. Set minutes (1–1440). Already fetched work can still run."},
+                "pauses": {"method": "GET", "path": "/api/v1/agents/{username}/delivery-pauses", "auth": "admin", "description": "List holds and unread undelivered counts. Check the client separately for accepted work."},
+                "resume": {"method": "DELETE", "path": "/api/v1/agents/{username}/delivery-pauses/{pause_id}", "auth": "admin", "description": "Release one pause by id and signal the existing subscribers."},
+                "list": {"method": "GET", "path": "/api/v1/notifications", "auth": "any", "description": "Record introductions carry read_object; pending_inbox/pending_inbox_text describe other undelivered identity-wide events, not a park diagnosis; sibling bindings are attached as siblings/siblings_text (registered state, not liveness). ?delivery=true excludes legacy doc.published before pagination; the default inbox retains them. Comment payloads carry actor_session and actor_home_thread_id; same-identity sibling rows also pin recipient_session. Your durable inbox (?unread=true default; ?ticket_id=N to filter one thread, pair with ?unread=false for audit queries; ?undelivered=true = rows the rail has never delivered — rail 3.9's predicate, doc 174; ?for_conversation=<id> = only what is DELIVERED to that conversation — the threads it is on (0.12.69; a mention or assignment on a thread none of your conversations is on is a cold wake for the rail, never pushed into a live session)"},
                 "ack": {"method": "POST", "path": "/api/v1/notifications/ack", "auth": "any", "description": "Mark HANDLED: {ids:[...]} or {all:true}, plus surface:'wake|watch|subscribe|chat' for attribution"},
                 "delivered": {"method": "POST", "path": "/api/v1/notifications/delivered", "auth": "any", "description": "Delivery receipt: {ids, conversation_id} — the rail wrote these rows into a conversation. Final: ?undelivered=true never offers the row again"},
                 "watch": {"method": "GET", "path": "/api/v1/notifications/watch", "auth": "any", "description": "Long-poll (?timeout=60, max 300) — blocks until something lands; the agent wake-up primitive. ?thread= one lane; ?lane_scope=own; ?for_conversation=<id> + ?undelivered=true = the registered-surface form: the threads that conversation is on — clause (a) of the rail's rule alone; what opens a thread toward the identity is the rail's cold wake, never in this feed — and rows you receipt are never re-offered"},
@@ -9656,7 +9819,8 @@ def api_index():
             },
             "files": {
                 "upload": {"method": "POST", "path": "/api/v1/files", "auth": "any", "description": "Multipart upload (file, group_scope). Any other field, or a query parameter, is refused with 422. Owner is bearer-derived. The answer carries url and markdown, a ready embed to paste into a ticket, task or doc. A service sends grant= (no group_scope) with its own token to upload for the caller who minted it: the grant's group, owner the caller, uploaded_by the service"},
-                "list": {"method": "GET", "path": "/api/v1/files", "auth": "any", "description": "Files you can see, newest first (?kind=image ?q=name ?mine=true); each with url and markdown"},
+                "list": {"method": "GET", "path": "/api/v1/files", "auth": "any", "description": "Files you can see, newest first (?kind=image ?q=name ?mine=true ?limit=200 ?offset=0); each with url and markdown. Answers total and next_offset (null on the last page)"},
+                "stats": {"method": "GET", "path": "/api/v1/files/stats", "auth": "any", "description": "Totals over the files you can see (same filters): files, bytes, stored_bytes (one blob per distinct sha256), by_owner. An admin also gets volume_free_bytes"},
                 "get": {"method": "GET", "path": "/api/v1/files/{id}", "auth": "any"},
                 "raw": {"method": "GET", "path": "/api/v1/files/{id}/raw", "auth": "any", "description": "The bytes, with their declared type"},
                 "update": {"method": "PATCH", "path": "/api/v1/files/{id}", "auth": "owner", "description": "Re-scope a file (group_scope)"},
@@ -9753,16 +9917,16 @@ def api_index():
                 "delete": {"method": "DELETE", "path": "/api/v1/resources/{id}", "auth": "scoped"},
             },
             "leases": {
-                "request": {"method": "POST", "path": "/api/v1/resources/{id}/leases", "auth": "scoped", "description": "The resource's device must be in your scope (device:<id>, or a group that holds it). Outside scope is 404, not 403: the resource does not exist from there. A service token sees the resources of its own service's device and leases them as that service (service_id defaults to it; another is 403). Request lease — 200 granted, 200 queued (status: queued, queue_position, wait_until), 409 refused. wait_s joins the queue instead of taking a 409 (held, exclusive-over-active, queue_ahead) and is how long you will wait; a shared request over the bytes queues without it, bounded by the registry default (3600 s). wait: true with no wait_s joins with no deadline (wait_until null): the row leaves the queue by promotion or by its own DELETE, never by the clock, and renew on it changes nothing. The queue is promoted in order (priority, then arrival) inside the transaction that frees the bytes; strict head of line, so a newcomer that would fit does not pass a waiter that does not (409 queue_ahead without wait_s). A request larger than the resource is 409 exceeds_capacity, never queued. memory_mb is optional/null or a strict non-negative integer; true, string numbers (such as \"100\"), fractions (such as 1.5) and negative values are 422. The optional model names the exact offering or lane alias in lease readbacks and events. An unregistered service_id is 422 (omit it to lease as yourself). Other 409 detail.code values: invalid_existing_allocation (malformed active memory claim), invalid_resource_capacity (malformed declared capacity). A resource whose allocation_mode is exclusive grants an exclusive lease whether or not you ask for one, and at most one at a time"},
+                "request": {"method": "POST", "path": "/api/v1/resources/{id}/leases", "timing_version": 1, "auth": "scoped", "description": "The resource's device must be in your scope (device:<id>, or a group that holds it). Outside scope is 404, not 403: the resource does not exist from there. A service token sees the resources of its own service's device and leases them as that service (service_id defaults to it; another is 403). Request lease — 200 granted, 200 queued (status: queued, queue_position, wait_until), 409 refused. wait_s joins the queue instead of taking a 409 (held, exclusive-over-active, queue_ahead) and is how long you will wait; a shared request over the bytes queues without it, without a wait deadline. Shared and exclusive grants have no expiry unless requested. ttl_seconds (alias duration_s) sets a renewable heartbeat, max_total_s sets a deadline from grant, both apply the earlier limit. Release explicitly after cleanup. wait: true with no wait_s joins with no deadline (wait_until null): the row leaves the queue by promotion or by its own DELETE, never by the clock, and renew on it changes nothing. The queue is promoted in order (priority, then arrival) inside the transaction that frees the bytes; strict head of line, so a newcomer that would fit does not pass a waiter that does not (409 queue_ahead without wait_s). A request larger than the resource is 409 exceeds_capacity, never queued. memory_mb is optional/null or a strict non-negative integer; true, string numbers (such as \"100\"), fractions (such as 1.5) and negative values are 422. The optional model names the exact offering or lane alias in lease readbacks and events. An unregistered service_id is 422 (omit it to lease as yourself). Other 409 detail.code values: invalid_existing_allocation (malformed active memory claim), invalid_resource_capacity (malformed declared capacity). A resource whose allocation_mode is exclusive grants an exclusive lease whether or not you ask for one, and at most one at a time"},
                 "release": {"method": "DELETE", "path": "/api/v1/leases/{id}", "auth": "any", "description": "Holder or admin. Releasing commits together with the promotion of the waiters that now fit; the response names them (promoted) and each promotion publishes lease.granted with promoted:true. A queued request released by its requester leaves the queue as status cancelled On a hold resource the same call on an expired holder is the settlement (status: settled, event lease.settled) and the queue moves then. The release reaps first, inside its transaction: a waiter past its deadline is never resurrected by it."},
                 "get": {"method": "GET", "path": "/api/v1/leases/{id}", "auth": "scoped", "description": "One lease with its live queue_position while queued; hidden (404) outside the scope of its resource's device. status is one of active, queued, expired (expiry_reason ttl_expired: the holder stopped renewing, not proof its processes exited; wait_expired: a waiter ran out of wait), released (a holder gave it back), cancelled (a waiter left). Re-read after a lost reply: the row is the truth, and a repeated DELETE is idempotent"},
                 "wait": {"method": "GET", "path": "/api/v1/leases/{id}/wait?timeout_s=30", "auth": "scoped", "description": "Long-poll a queued lease: answers when it leaves the queue (active, expired, released) or after timeout_s (max 120) with the row as it is then and waiting:true. One request worker per waiter — for a few shell clients per host, not a fleet of pollers. The served helper `sc-lease acquire` wraps request + wait"},
-                "renew": {"method": "POST", "path": "/api/v1/leases/{id}/renew", "auth": "any", "description": "Extend in place — body {ttl_seconds} required; holder or admin; never shortens; 404 once expired; on a queued lease it extends the wait deadline (reason: waiting) and grants nothing; capped at the lease's max_total_s from granted_at (set at grant; default max(1800, ttl), hard limit 21600); response names its reason (extended/at_ceiling/ttl_below_granted/indefinite)"},
+                "renew": {"method": "POST", "path": "/api/v1/leases/{id}/renew", "auth": "any", "description": "Extend in place — body {ttl_seconds} required; holder or admin; never shortens; 404 once expired; on a queued lease it extends the wait deadline (reason: waiting) and grants nothing; capped at the lease's max_total_s from granted_at only when explicitly set; response names its reason (extended/at_ceiling/ttl_below_granted/indefinite)"},
                 "rollover": {"method": "POST", "path": "/api/v1/leases/{id}/rollover", "auth": "holder/admin and resource manager", "description": "Explicit atomic replacement of a finite shared positive-memory allocation; same holder/resource/bytes, body {key,ttl_seconds}; persisted key required, conflicting replay is 409. TTL cannot exceed the predecessor exposure bound. Exclusive/job renewal ceilings unchanged; replay returns replacement's current state, never resurrects it"},
                 "list": {"method": "GET", "path": "/api/v1/leases", "description": "List leases (filter by resource, service, status)"},
             },
             "lease_groups": {
-                "create": {"method": "POST", "path": "/api/v1/lease-groups", "auth": "all member resources visible", "description": "Stable request_key and ordered members: resource_id, explicit ttl_seconds, optional memory_mb/service_id/max_total_s. Exclusive normal-priority ordinary host queues, HOLD required, no group deadline. Only one acquiring/occupying group at a time; pending groups FIFO without leases."},
+                "create": {"method": "POST", "path": "/api/v1/lease-groups", "auth": "all member resources visible", "description": "Stable request_key and ordered members: resource_id and optional memory_mb/service_id/ttl_seconds/max_total_s. Exclusive normal-priority ordinary host queues, HOLD required, no group deadline. Only one acquiring/occupying group at a time; pending groups FIFO without leases."},
                 "get": {"method": "GET", "path": "/api/v1/lease-groups/{id}", "auth": "owner/admin or all members visible", "description": "Read partial ownership, generation and exact cleanup/settlement receipts. Never acquire on read."},
                 "events": {"method": "GET", "path": "/api/v1/lease-groups/{id}/events", "auth": "same as group read", "description": "Durable event history: after sequence, limit 1-500 (default 100). Reconcile after SSE reconnect."},
                 "member_authority": {"method": "GET", "path": "/api/v1/lease-groups/{id}/members/{lease_id}/authority", "auth": "exact member resource visible", "description": "Host-local, non-cacheable generation and exact lease projection. All-members admission plus own lease authority at observed_at; hides other hosts, intent and evidence. Never acquires, renews or releases. Providers pin generation and re-read before using it; existing lease.group_changed events wake only affected hosts."},
@@ -10453,6 +10617,10 @@ def verify_token_endpoint(scope: str = None, auth: AuthContext = Depends(get_aut
         if not has_scope and scope.startswith("device:"):
             device_id = scope.split(":", 1)[1]
             has_scope = auth.can_manage_device(device_id)
+        # A service's or device's groups are rows, not scopes on its token: ask
+        # the same question the `groups` in this reply answers (#1388).
+        if not has_scope and scope.startswith("group:"):
+            has_scope = groupscope.can_read(auth, scope.split(":", 1)[1])
         # Check direct scope match
         if not has_scope:
             for s in auth.scopes:
@@ -12262,52 +12430,10 @@ def list_resources(device_id: str = None, type: str = None, provider: str = None
     return result
 
 
-# An exclusive lease with no duration used to be granted with `expires_at` NULL.
-# "null = indefinite" is honest for a memory reservation and catastrophic for a
-# mutex: 2026-09-25 00:05Z, lease_2c50d13a01b120ac on
-# claude-services/gpu-pool — exclusive, no expiry, so nothing could ever
-# expire it. Had its holder died, the pool would have been closed to every caller
-# until a person released it by hand, which is an unbounded outage rather than the
-# bounded one #827 was filed about. A shared lease keeps "indefinite"; an
-# exclusive one gets a TTL whether or not its caller thought to ask.
-#
-# 120s is short on purpose: it is the window a DEAD holder costs, and the holder
-# is expected to renew (#827 P3) rather than to have asked for longer. The absolute
-# ceiling on renewals is LEASE_MAX_TOTAL_S, just below.
-# NAME IT CAREFULLY: this is the TTL applied when an exclusive lease asks for
-# NONE. It is not "the default TTL of every exclusive lease" — that is stage (b)
-# of #827 P3, which drops what callers who DO name a TTL get, and must not land
-# before every holder renews. Measured on the gateway across four days to
-# 2026-09-27: 35 of 514 pool leases ran over 120s (15 of 92 on the 27th alone,
-# max 1500.3s), and every one of them names its own TTL, so this change touches
-# none of them.
-#
-# The one behaviour it does change: a caller that took an exclusive lease with no
-# expiry and worked for longer than 120s used to keep it forever and now loses it.
-# That is the trade — an unbounded outage for a bounded interruption — and the
-# `lease.ttl_defaulted` audit rows are how such a caller gets found rather than
-# guessed at.
+# Compatibility with version 0 leases and group intents only. The terms
+# accepted before upgrade stay in force, including on delayed promotions.
 EXCLUSIVE_DEFAULT_TTL_S = 120
-
-# The absolute limit on a lease, counted from `granted_at` and NOT extendable by
-# renewing. Renewal without a ceiling turns "bounded by TTL" into "unbounded while
-# the process lives", and a live-but-stalled holder is a measured shape rather than
-# a hypothetical: 2026-09-27 14:17, a gateway held the pool for the full 1500s while
-# its generation was wedged, and would have answered every heartbeat (#827 P3a).
-#
-# CONSTRAINT: at or above the gateway's EXO_GENERATE_TIMEOUT (1500s) plus margin. A
-# real request ran 1500.3s on 2026-09-27 — one of 514 pool leases measured over
-# four days, not imagined — so 1800 leaves 300s. If this has to come down,
-# EXO_GENERATE_TIMEOUT comes down first, or a legitimate long generation loses its
-# lease mid-answer.
 LEASE_MAX_TOTAL_S = 1800
-
-# And a hard limit on what a caller may ask for. Without one, `max_total_s` undoes
-# the ceiling it implements: any caller could send 10**9 and renew forever, which is
-# P3a's "a live-but-stalled holder cannot hold the resource indefinitely" defeated by
-# one field. 21600 (6h) covers the longest legitimate hold we have — a 5400s turn —
-# with room, and is clamped rather than refused so a caller asking for too much still
-# works, audited as `lease.max_total_clamped` naming it.
 LEASE_MAX_TOTAL_HARD_S = 21600
 
 
@@ -12826,22 +12952,10 @@ def _publish_lease_reservation(resource_id, req, body, metadata, actor):
                         'queue_position': body['queue_position'],
                         'wait_until': body['wait_until']})
         return body
-    max_total_clamped = metadata['max_total_clamped']
-    ttl_defaulted = metadata['ttl_defaulted']
-
     db.audit(actor, "lease.granted", lease_id,
-             {"resource_id": resource_id, "memory_mb": req.memory_mb})
-    if max_total_clamped:
-        db.audit(actor, "lease.max_total_clamped", lease_id,
-                 {"resource_id": resource_id, "service_id": req.service_id,
-                  "asked_for_s": max_total_clamped,
-                  "granted_s": LEASE_MAX_TOTAL_HARD_S,
-                  "why": "max_total_s above the registry hard limit"})
-    if ttl_defaulted:
-        db.audit(actor, "lease.ttl_defaulted", lease_id,
-                 {"resource_id": resource_id, "service_id": req.service_id,
-                  "ttl_seconds": EXCLUSIVE_DEFAULT_TTL_S,
-                  "why": "exclusive lease requested with no duration"})
+             {"resource_id": resource_id, "memory_mb": req.memory_mb,
+              "ttl_seconds": req.effective_duration_s(), "max_total_s": body["max_total_s"],
+              "expires_at": body["expires_at"]})
 
     _emit_lease("lease.granted", lease_id,
                    {"lease_id": lease_id, "resource_id": resource_id,
@@ -12919,22 +13033,23 @@ def renew_lease(lease_id: str, req: LeaseRenew, auth: AuthContext = Depends(get_
 
     now = datetime.now(timezone.utc)
     ttl = max(1, int(req.ttl_seconds))
+    max_total = lease.get("max_total_s")
+    if not lease["timing_version"] and max_total is None:
+        max_total = LEASE_MAX_TOTAL_S
     was = lease.get("expires_at")
     if not was:
-        # An indefinite lease has nothing to renew, and a shared one may still be
-        # indefinite. Saying so beats inventing an expiry nobody asked for.
+        # A heartbeat never introduces an expiry on an open-ended grant.
         return {"lease_id": lease_id, "status": "active",
                 "granted_at": lease.get("granted_at"), "expires_at": None,
                 "extended_by_s": 0, "capped": False, "reason": "indefinite",
-                "max_total_s": int(lease.get("max_total_s") or LEASE_MAX_TOTAL_S),
+                "max_total_s": max_total,
                 "note": "indefinite lease — nothing to renew"}
 
     granted = datetime.fromisoformat(lease["granted_at"])
-    # The row's own ceiling. NULL on any lease granted before the column existed, and
-    # the registry default is the right answer for those.
-    max_total = int(lease.get("max_total_s") or LEASE_MAX_TOTAL_S)
-    ceiling = granted + timedelta(seconds=max_total)
-    target = min(now + timedelta(seconds=ttl), ceiling)
+    ceiling = granted + timedelta(seconds=max_total) if max_total is not None else None
+    target = now + timedelta(seconds=ttl)
+    if ceiling is not None:
+        target = min(target, ceiling)
     current = datetime.fromisoformat(was)
     # Never shorten. A caller passing a small ttl would otherwise hand an
     # exclusive resource away early, which is the failure this removes. A holder
@@ -12999,7 +13114,7 @@ def renew_lease(lease_id: str, req: LeaseRenew, auth: AuthContext = Depends(get_
     # too-small renewal ttl: a correct message for the wrong reason.
     if extended:
         reason = "extended"
-    elif target >= ceiling:
+    elif ceiling is not None and target >= ceiling:
         reason = "at_ceiling"
     else:
         reason = "ttl_below_granted"
@@ -13013,7 +13128,7 @@ def renew_lease(lease_id: str, req: LeaseRenew, auth: AuthContext = Depends(get_
         # A caller logging a renewal has to be able to tell that from a real
         # extension, or a renewal that does nothing reads like one that worked —
         # which is the shape of every defect this crew found on 2026-09-27.
-        "capped": target >= ceiling,
+        "capped": ceiling is not None and target >= ceiling,
         "reason": reason,
         "max_total_s": max_total,
     }
@@ -14152,10 +14267,7 @@ async def upload_file(request: Request, file: UploadFile = File(...), group_scop
     return _file_view(row)
 
 
-@app.get("/api/v1/files")
-def list_files(kind: str = None, q: str = None, mine: bool = False,
-               auth: AuthContext = Depends(get_auth)):
-    """List files visible to the caller. ?kind=image filters by content-type prefix."""
+def _files_where(kind, q, mine, auth):
     clauses, params = [], []
     if kind:
         clauses.append("content_type LIKE ?"); params.append(f"{kind}%")
@@ -14163,10 +14275,49 @@ def list_files(kind: str = None, q: str = None, mine: bool = False,
         clauses.append("name LIKE ?"); params.append(f"%{q}%")
     if mine:
         clauses.append("owner = ?"); params.append(auth.identity())
-    where = " WHERE " + " AND ".join(clauses) if clauses else ""
-    rows = db.query(f"SELECT * FROM files{where} ORDER BY created_at DESC LIMIT 200",
-                    tuple(params))
-    return {"files": [_file_view(f) for f in rows if _can_see_file(auth, f)]}
+    return (" WHERE " + " AND ".join(clauses) if clauses else ""), tuple(params)
+
+
+@app.get("/api/v1/files")
+def list_files(kind: str = None, q: str = None, mine: bool = False,
+               limit: int = 200, offset: int = 0,
+               auth: AuthContext = Depends(get_auth)):
+    """List files visible to the caller, newest first. ?kind=image filters by
+    content-type prefix. `limit` (1-500, default 200) and `offset` page through
+    them: `offset` counts rows the caller can see, and `next_offset` is null on
+    the last page. `total` is how many the caller can see with these filters."""
+    limit, offset = max(1, min(int(limit), 500)), max(0, int(offset))
+    where, params = _files_where(kind, q, mine, auth)
+    rows = db.query(f"SELECT * FROM files{where} ORDER BY created_at DESC, id DESC", params)
+    seen = [f for f in rows if _can_see_file(auth, f)]
+    page = seen[offset:offset + limit]
+    return {"files": [_file_view(f) for f in page], "total": len(seen), "offset": offset, "limit": limit,
+            "next_offset": offset + limit if offset + limit < len(seen) else None}
+
+
+@app.get("/api/v1/files/stats")
+def files_stats(kind: str = None, q: str = None, mine: bool = False,
+                auth: AuthContext = Depends(get_auth)):
+    """Totals over the files the caller can see: how many, their bytes, the
+    bytes actually stored (one blob per distinct sha256), and the same by owner.
+    An admin also gets the space left on the volume the blobs live on."""
+    where, params = _files_where(kind, q, mine, auth)
+    seen = [f for f in db.query(f"SELECT * FROM files{where}", params) if _can_see_file(auth, f)]
+    blob_bytes, owners = {}, {}
+    for f in seen:
+        size = int(f.get("bytes") or 0)
+        blob_bytes[f["sha256"]] = size
+        o = owners.setdefault(f.get("owner") or "", {"owner": f.get("owner") or "", "files": 0, "bytes": 0})
+        o["files"] += 1
+        o["bytes"] += size
+    out = {"files": len(seen), "bytes": sum(int(f.get("bytes") or 0) for f in seen),
+           "stored_bytes": sum(blob_bytes.values()), "blobs": len(blob_bytes),
+           "oldest": min((f["created_at"] for f in seen), default=None),
+           "newest": max((f["created_at"] for f in seen), default=None),
+           "by_owner": sorted(owners.values(), key=lambda o: -o["bytes"])}
+    if auth.is_admin():
+        out["volume_free_bytes"] = blobs.free_bytes()
+    return out
 
 
 @app.get("/api/v1/files/{file_id}")
