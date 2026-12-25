@@ -784,6 +784,25 @@ def main():
               _os.path.exists(f"{home1}/.samcloud/token.hdr")
               and (_os.stat(f"{home1}/.samcloud/token.hdr").st_mode & 0o777) == 0o600
               and not _os.path.exists(f"{home1}/.samcloud/stg-token.hdr"))
+        # #981: the supervisor's umask is the one every file a holder writes inherits,
+        # and no shell rc file reaches those writes. 63 == 0o077.
+        sup = [_os.path.join(dp, fn)
+               for dp, _, fns in _os.walk(f"{home1}/.config") for fn in fns
+               if fn.endswith((".plist", ".service"))]
+        check("the staged supervisor sets an owner-only umask for the holder",
+              bool(sup) and all(
+                  ("<key>Umask</key><integer>63</integer>" in open(f).read())
+                  if f.endswith(".plist") else ("UMask=0077" in open(f).read())
+                  for f in sup),
+              [f for f in sup if "mask" not in open(f).read().lower()])
+        # Source-level, and said so: exercising the rail's own umask would mean starting a
+        # holder. The default is what matters — a seat may raise it with RAIL_UMASK, but an
+        # unreadable value must not leave the mode permissive.
+        _rail_src = open(f"{home1}/.local/bin/samcloud-rail.prod").read()
+        check("the rail defaults RAIL_UMASK to owner-only and fails closed on a bad value",
+              'os.umask(int(_conf("RAIL_UMASK", "0077"), 8))' in _rail_src
+              and "except ValueError:" in _rail_src and "os.umask(0o077)" in _rail_src)
+
         check("installer seeds the ground truth and stages supervision without starting it",
               "samcloud:ground-truth" in open(f"{home1}/.claude/CLAUDE.md").read()
               and any("samcloud-listen" in open(_os.path.join(dp, fn)).read()
