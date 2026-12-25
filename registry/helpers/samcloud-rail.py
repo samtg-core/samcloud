@@ -73,7 +73,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-RAIL_VERSION = "3.21.0"   # Tasks come back after a compaction; a running holder is not told its siblings (tasks 2304, 2305).
+RAIL_VERSION = "3.22.0"   # A holder's files are owner-only by default: RAIL_UMASK, and Umask in the staged supervisor (#981).
 
 # ── config ───────────────────────────────────────────────────────────────────
 
@@ -228,6 +228,17 @@ MINT_TOKEN_PATH = Path(_conf("RAIL_MINT_TOKEN_PATH", str(TOKEN_PATH)))
 # reliably have it on PATH (#153) — mirror the v2 handler's fix.
 os.environ["PATH"] = (f"{HOME}/.local/bin:/usr/local/bin:/opt/homebrew/bin:"
                       + os.environ.get("PATH", "/usr/bin:/bin"))
+# #981: a holder inherits this, so it decides the mode of everything the holder
+# writes: payloads, `curl -o`, a #!/bin/sh it shells out to. The staged plist and
+# unit carry the same umask; this covers a listener started by hand. A key, not
+# a constant: a seat that writes files another account reads (model weights under
+# /Users/Shared, say) widens at that write, ( umask 022; <the write> ), or sets
+# RAIL_UMASK in wake.env. Serving your own files needs no widen.
+try:
+    os.umask(int(_conf("RAIL_UMASK", "0077"), 8))
+except ValueError:
+    os.umask(0o077)   # an unreadable RAIL_UMASK must not leave the mode permissive
+
 
 
 def log(msg: str) -> None:

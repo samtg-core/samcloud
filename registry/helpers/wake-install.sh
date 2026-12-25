@@ -387,6 +387,10 @@ if [ "$OS" = "Darwin" ]; then
         <string>$BIN_DIR/samcloud-listen</string>
     </array>
     <key>UserName</key><string>$ME</string>
+    <!-- #981: 63 is 0o077. A holder descends from this job, so every file it
+         writes inherits this, including `curl -o` and any #!/bin/sh it runs,
+         which no shell rc file reaches. -->
+    <key>Umask</key><integer>63</integer>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
     <key>StandardOutPath</key><string>$HOME/logs/samcloud-listen.out</string>
@@ -422,6 +426,8 @@ After=network-online.target
 
 [Service]
 ExecStart=/usr/bin/python3 $BIN_DIR/samcloud-listen
+# #981: owner-only for the holder and everything it spawns (see the plist note).
+UMask=0077
 Restart=always
 RestartSec=5
 
