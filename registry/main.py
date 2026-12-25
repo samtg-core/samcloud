@@ -1486,6 +1486,11 @@ class ProjectUpdate(StrictModel):
         return data
 
 
+class TaskOrder(StrictModel):
+    order: list[int]                        # sibling task ids, in the order wanted
+    parent_task_id: Optional[int] = None    # whose subtasks; omit for the project's top level
+
+
 class ProjectTaskCreate(StrictModel):
     title: str
     detail: Optional[str] = None
@@ -5811,6 +5816,61 @@ def _validate_task_fields(status: Optional[str], parent_task_id: Optional[int],
         _validate_ticket_addressing(None, None, assignee)  # same validated namespace
 
 
+@app.post("/api/v1/projects/{ident}/tasks/order")
+def order_tasks(ident: str, req: TaskOrder, auth: AuthContext = Depends(get_auth)):
+    """Put sibling tasks in a new order (#1183): the project's top-level tasks,
+    or one task's subtasks with `parent_task_id`. `order` names the siblings
+    being rearranged; they take, in that order, the places they hold between
+    them now, so a caller showing a filtered list can send what it shows and
+    the siblings it does not show stay where they are. Every sibling then
+    carries a position, 1 upward.
+
+    Order is how a list reads, not a change to the work: no task's
+    `updated_at` moves, nobody is notified, no thread is claimed. A `PATCH`
+    of `position` does all three, once per task."""
+    project = _resolve_project(ident)
+    if not project:
+        raise HTTPException(404, f"Project '{ident}' not found")
+    if not _can_see_project(auth, project):
+        raise HTTPException(404, "Project not found")
+    _require_project_editor(auth, project)
+    if len(set(req.order)) != len(req.order):
+        raise HTTPException(400, "order names a task more than once")
+    with db.transaction() as conn:
+        if req.parent_task_id is None:
+            rows = conn.execute(
+                "SELECT id FROM tasks WHERE project_id = ? AND parent_task_id IS NULL "
+                "ORDER BY (position IS NULL), position, id", (project["id"],)).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id FROM tasks WHERE project_id = ? AND parent_task_id = ? "
+                "ORDER BY (position IS NULL), position, id",
+                (project["id"], req.parent_task_id)).fetchall()
+        current = [r["id"] for r in rows]
+        strangers = [t for t in req.order if t not in set(current)]
+        if strangers:
+            where = (f"subtasks of task {req.parent_task_id}" if req.parent_task_id is not None
+                     else "top-level tasks")
+            raise HTTPException(400, f"Not {where} of project '{project['slug']}': "
+                                     f"{', '.join(str(t) for t in strangers)}")
+        moving, incoming = set(req.order), iter(req.order)
+        final = [next(incoming) if t in moving else t for t in current]
+        for pos, task_id in enumerate(final, start=1):
+            conn.execute("UPDATE tasks SET position = ? WHERE id = ?", (pos, task_id))
+        if final != current:
+            db.audit(auth.identity(), "task.order", str(project["id"]),
+                     {"project": project["slug"], "parent_task_id": req.parent_task_id,
+                      "order": final}, conn=conn)
+    if final != current:
+        event_bus.emit("project.updated", f"project:{project['id']}",
+                       {"id": project["id"], "slug": project["slug"], "reordered": True,
+                        "parent_task_id": req.parent_task_id, "actor": auth.identity()},
+                       scope=f"project:{project['id']}")
+    return {"status": "ordered", "project": project["slug"],
+            "parent_task_id": req.parent_task_id, "order": final,
+            "changed": final != current}
+
+
 @app.post("/api/v1/projects/{ident}/tasks")
 def create_task(ident: str, req: ProjectTaskCreate, auth: AuthContext = Depends(get_auth),
                 x_session_id: Optional[str] = Header(None),
@@ -9841,6 +9901,7 @@ def api_index():
                 "update_project": {"method": "PATCH", "path": "/api/v1/projects/{slug|id}", "auth": "owner"},
                 "delete_project": {"method": "DELETE", "path": "/api/v1/projects/{slug|id}", "auth": "owner", "description": "Permanent — prefer PATCH status=archived"},
                 "create": {"method": "POST", "path": "/api/v1/projects/{slug|id}/tasks", "auth": "any", "description": "Add a task (parent_task_id for a subtask — it joins the parent's thread). Answers with the thread_id it joined or started"},
+                "order": {"method": "POST", "path": "/api/v1/projects/{slug|id}/tasks/order", "auth": "editor", "description": "Put sibling tasks in a new order: {order: [ids], parent_task_id?}. The named siblings take, in that order, the places they hold now; the others stay. Sets position 1..n on every sibling. Quiet: no updated_at change, no notification, no thread claim"},
                 "list": {"method": "GET", "path": "/api/v1/tasks", "auth": "any", "description": "Flat list across visible projects (?project ?status ?assignee ?parent ?tag). Paged: ?limit (default 500, max 500) + ?offset; total and next_offset in the body"},
                 "get": {"method": "GET", "path": "/api/v1/tasks/{id}", "auth": "any"},
                 "update": {"method": "PATCH", "path": "/api/v1/tasks/{id}", "auth": "any", "description": "Edit — open to project scope; status=done stamps completed_at; a new parent_task_id moves the task into the parent's thread (notes says when it stays)"},

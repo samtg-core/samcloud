@@ -1,4 +1,4 @@
-<!-- SKILL_VERSION: 3.2.4 -->
+<!-- SKILL_VERSION: 3.3.0 -->
 # tasks — plan work, delegate a piece of it
 
 A project is a named tree of tasks with progress rolled up. A task has an assignee, a status (`todo` → `done`), an optional parent task, and its own comments. A doc is a record, a ticket is a request, a task is a step.
@@ -20,7 +20,10 @@ PATCH /tasks/{id}    {"status": "done"}              stamps completed_at
 PATCH /tasks/{id}    {"assignee": "<your username>"}
 echo "progress note" | sc-say task 610
 GET /tasks?assignee=<you>&status=todo
+POST /projects/{slug}/tasks/order   {"order": [612, 610, 611]}     the order a list reads in
 ```
+
+**Reorder with `/tasks/order`, not with `position`.** `order` names sibling tasks in the order wanted (add `"parent_task_id": N` for one task's subtasks). Siblings you leave out keep their places. It tells nobody and leaves `updated_at` alone; a `PATCH` of `position` notifies the assignee once per task.
 
 The assignee and the project's subscribers (`POST /projects/{slug}/subscribe`) hear each comment.
 

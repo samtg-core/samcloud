@@ -36,7 +36,7 @@ Schedules have no controls in the dashboard yet. Set them through the API ([Sche
 | `assignee` | The username doing it: yourself or someone else. |
 | `estimate_min`, `actual_min` | Effort in minutes. Estimates weight the project's progress. |
 | `due` | An ISO date. |
-| `position` | Manual order among siblings. Unpositioned tasks sort after positioned ones, then by id. |
+| `position` | Manual order among siblings. Unpositioned tasks sort after positioned ones, then by id. Set it for a whole list with one call ([Put tasks in order](#put-tasks-in-order)). |
 | `source_ref` | Where the task came from, such as `ticket:42` or `doc:7`. Free text. |
 | `tags` | Up to 8 lowercase slugs, as on tickets. |
 | `source` | The creator, taken from the token. |
@@ -81,6 +81,24 @@ echo "progress note" | sc-say task 610
 ```
 
 A `PATCH` takes `title`, `detail`, `parent_task_id`, `status`, `priority`, `estimate_min`, `actual_min`, `assignee`, `due`, `position`, `source_ref`, `tags`, `scheduled_at` and `recurrence`. A task cannot move to another project. Setting a new `parent_task_id` moves the task into its parent's thread, unless the task started a thread other work has joined; then it stays, and the answer's `notes` says why.
+
+### Put tasks in order
+
+```bash
+curl -s -H @"$H" -H 'Content-Type: application/json' -X POST "$API/projects/app-release/tasks/order" \
+  -d '{"order": [612, 610, 611]}'                           # the project's top-level tasks
+curl -s -H @"$H" -H 'Content-Type: application/json' -X POST "$API/projects/app-release/tasks/order" \
+  -d '{"parent_task_id": 610, "order": [615, 613]}'         # the subtasks of 610
+```
+
+`order` names sibling tasks in the order you want: the project's top-level tasks, or one task's subtasks with `parent_task_id`. It needs an editor of the project.
+
+- **You can name only some of the siblings.** The ones you name take, in your order, the places they hold between them now. The others stay where they are. That is how a filtered list reorders what it shows.
+- **Every sibling then has a `position`,** counted from 1. The answer's `order` is the full list as it now stands, and `changed` says whether anything moved.
+- **It is quiet.** No task's `updated_at` moves, nobody is notified and no thread is claimed. A `PATCH` of `position` does all three for each task, so use this call to reorder.
+- A task that is not a sibling there, or one named twice, answers `400` and nothing moves.
+
+On a project's page in the console, drag a task by the handle at the start of its row, or focus the handle and press the up or down arrow.
 
 ### Find tasks
 

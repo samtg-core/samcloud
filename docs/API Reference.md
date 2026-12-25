@@ -688,6 +688,7 @@ A mention (`@name`) notifies that member of the ticket's group; `notes` says whe
 | POST | `/api/v1/projects/{ident}/subscribe` | viewer | Opt into the project's task events (`task.created`, `task.updated`, `task.delegated`, `task.commented`) |
 | DELETE | `/api/v1/projects/{ident}/subscribe` | any | Stop |
 | POST | `/api/v1/projects/{ident}/tasks` | editor | Add a task, or a subtask with `parent_task_id`; answers the `thread_id` it joined |
+| POST | `/api/v1/projects/{ident}/tasks/order` | editor | Put sibling tasks in a new order: `order` (ids) and an optional `parent_task_id`. Quiet: no notification, no `updated_at` change |
 | GET | `/api/v1/tasks` | scoped | Tasks across your projects. `?project`, `?status`, `?assignee`, `?parent`, `?tag`, `?limit` (500, at most 500), `?offset`; `total` and `next_offset` in the body |
 | GET | `/api/v1/tasks/{task_id}` | scoped | One task |
 | PATCH | `/api/v1/tasks/{task_id}` | editor | Edit; `status=done` stamps `completed_at`; a new assignee gets one inbox row |
