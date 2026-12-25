@@ -3325,6 +3325,29 @@ class TestDocTree:
             assert got["path"] == [{"id": hidden}]
             assert got["path_text"] == f"#{hidden} / Seat doc"
 
+    def test_a_sub_doc_goes_in_its_parents_group(self, client):
+        """#997: a child that names no group lands where its parent is, when
+        the writer edits that group; a named group still wins, and a writer
+        who only reads the parent's group keeps their own default."""
+        app = _get_app()
+        with TestClient(app) as raw:
+            for g in ("PG", "OWN"):
+                _create_group(client, g, g)
+            mk = lambda c, **kw: c.post("/api/v1/docs", json={"title": "t", "body": "b", **kw}).json()
+            parent = mk(client, title="Tree root", group_scope="PG")["doc_id"]
+            loose = mk(client, title="Admin loose")
+            assert loose["group_scope"] != "PG"
+            assert mk(client, title="Admin child", parent_doc_id=parent)["group_scope"] == "PG"
+            assert mk(client, title="Named child", parent_doc_id=parent,
+                      group_scope="OWN")["group_scope"] == "OWN"
+            token, uid = _invite_and_activate(client, raw, "sub-seat", ["group:OWN", "group:PG"])
+            client.patch(f"/api/v1/groups/OWN/members/{uid}", json={"role": "editor"})
+            seat = AuthedClient(raw, token)
+            # a viewer of the parent's group cannot write there: their own default
+            assert mk(seat, title="Viewer child", parent_doc_id=parent)["group_scope"] == "OWN"
+            client.patch(f"/api/v1/groups/PG/members/{uid}", json={"role": "editor"})
+            assert mk(seat, title="Editor child", parent_doc_id=parent)["group_scope"] == "PG"
+
     def test_the_tree_reads_the_callers_groups_once(self, client):
         """A non-admin read used to re-read the caller's memberships once per
         doc in the table, a few thousand queries per read in production."""
