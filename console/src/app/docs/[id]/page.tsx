@@ -4,6 +4,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { useEvents } from '@/hooks/useEvents';
 import { Markdown } from '@/components/Markdown';
 import { AttachButton } from '@/components/AttachButton';
+import { useScopeGroups } from '@/lib/useScopeGroups';
 import type { DocDetail, DocRevisionMeta } from '@/lib/registry';
 
 const PROXY = '/api/registry';
@@ -35,6 +36,9 @@ export default function DocDetailPage({ params }: { params: Promise<{ id: string
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [actionError, setActionError] = useState('');
+  // Groups this person can move the doc to. The registry decides who may
+  // (the doc's owner, or an owner of its group); a refusal shows its reason.
+  const groups = useScopeGroups();
 
   // Edit is a toggle on the document itself (double-click / Edit), not a
   // permanent second field. The editor pre-fills from the current body and
@@ -138,6 +142,13 @@ export default function DocDetailPage({ params }: { params: Promise<{ id: string
     const ok = await mutate('POST', `/api/v1/docs/${docId}/comments`, { body: commentBody });
     if (ok) { setCommentBody(''); await loadDoc(viewRev); }
     setCommenting(false);
+  }
+
+  async function handleGroup(group_scope: string) {
+    if (!group_scope || group_scope === doc?.group_scope) return;
+    await mutate('PATCH', `/api/v1/docs/${docId}`, { group_scope });
+    // Reload either way, so a refused move puts the select back on the real group.
+    await loadDoc(viewRev);
   }
 
   async function handleStatus(status: string) {
@@ -357,6 +368,23 @@ export default function DocDetailPage({ params }: { params: Promise<{ id: string
               ))}
             </div>
           </div>
+
+          {groups.length > 0 && (
+            <div className="space-y-2">
+              <h3 className="text-xs font-semibold text-zinc-400 uppercase tracking-wide">Group</h3>
+              <select
+                aria-label="Group"
+                value={doc.group_scope || ''}
+                onChange={e => handleGroup(e.target.value)}
+                className="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-200"
+              >
+                {Array.from(new Set([doc.group_scope || '', ...groups])).filter(Boolean).map(g => (
+                  <option key={g} value={g}>{g}</option>
+                ))}
+              </select>
+              <p className="text-xs text-zinc-600">Who can read this doc. Sub-docs keep their own group.</p>
+            </div>
+          )}
 
           <div className="space-y-2">
             <h3 className="text-xs font-semibold text-zinc-400 uppercase tracking-wide">Lifecycle</h3>

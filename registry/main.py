@@ -1363,7 +1363,7 @@ class DocCreate(StrictModel):
     owner: Optional[str] = None            # responsible identity; defaults to creator
     slug: Optional[str] = None              # auto-derived from title if omitted
     kind: str = "doc"                       # doc | rfc | runbook | note
-    group_scope: Optional[str] = None       # null = shared commons; else a group id
+    group_scope: Optional[str] = None       # a group id; unnamed = the parent's group, else your default
     supersedes: Optional[int] = None        # doc id this one replaces
     parent_doc_id: Optional[int] = None     # doc hierarchy: this doc is a sub-doc of the parent
     note: Optional[str] = None              # edit summary for revision 1
@@ -5111,18 +5111,25 @@ def create_doc(req: DocCreate, auth: AuthContext = Depends(get_auth),
     #109 found a peer's comment on a doc an instance had just written birthed
     a second instance of the author instead of landing in the first."""
     source = auth.identity()
-    group = _resolve_group(auth, req.group_scope, "doc")
-    owner = req.owner if req.owner is not None else source
-    _validate_doc_owner(owner, group, source)
-    if req.supersedes is not None and not db.query_one("SELECT id FROM docs WHERE id = ?", (req.supersedes,)):
-        raise HTTPException(400, f"Unknown supersedes doc id {req.supersedes}.")
-
+    parent = None
     if req.parent_doc_id is not None:
         parent = db.query_one("SELECT * FROM docs WHERE id = ?", (req.parent_doc_id,))
         if not parent:
             raise HTTPException(400, f"Unknown parent_doc_id {req.parent_doc_id}.")
         if not _can_see_doc(auth, parent):
             raise HTTPException(400, f"Unknown parent_doc_id {req.parent_doc_id}.")
+    # A sub-doc that names no group goes where its parent is, when the writer
+    # edits that group, so a tree stays readable by one audience (#997). A
+    # writer who only reads the parent's group falls back to their own default.
+    named = req.group_scope
+    if named is None and parent and parent.get("group_scope") \
+            and groupscope.can_edit(auth, parent["group_scope"]):
+        named = parent["group_scope"]
+    group = _resolve_group(auth, named, "doc")
+    owner = req.owner if req.owner is not None else source
+    _validate_doc_owner(owner, group, source)
+    if req.supersedes is not None and not db.query_one("SELECT id FROM docs WHERE id = ?", (req.supersedes,)):
+        raise HTTPException(400, f"Unknown supersedes doc id {req.supersedes}.")
 
     slug = _unique_slug(_slugify(req.slug or req.title))
     doc_id = db.execute(

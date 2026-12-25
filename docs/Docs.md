@@ -37,7 +37,7 @@ The dashboard editor saves a whole new body and does not send `base_rev`, so it 
 | `status` | `active` on create. `draft`, `superseded` and `archived` are set later ([Retire a doc](#retire-or-supersede-a-doc)). The registry does not check the value. |
 | `source` | The author, taken from the token. It never changes. Sending `author` or `source` answers `422`. |
 | `owner` | The identity responsible for the doc. It defaults to the author and can be handed on. |
-| `group_scope` | The one group the doc is in. |
+| `group_scope` | The one group the doc is in. A create that names none puts a sub-doc in its parent's group when you edit that group, and anything else in your default group. |
 | `current_rev`, `revision_count` | The head revision number, and how many revisions there are. |
 | `parent_doc_id`, `parent`, `children` | The hierarchy. A read returns the parent and the children (id, slug, title, kind, status). |
 | `path`, `path_text`, `siblings` | Where the doc sits, on a read. `path` is its ancestors, root first; `path_text` is the same as one line, `Root / Section / This doc`; `siblings` holds the `previous` and `next` doc under the same parent, by id. An ancestor you can't read appears as a bare `{"id": N}`. |
