@@ -2,6 +2,13 @@
 
 What each release changed.
 
+## 2026-12-25 — Clip links play in the browser
+
+- **A video, audio or image file uploaded as `application/octet-stream` is served as its media type** (ticket #1045; tools skill 3.30.1, Files). Browsers, `curl -F` and ffmpeg pipelines send the generic type for an `.mp4`, so every clip was stored generic and its `/files/{id}/raw` link downloaded instead of playing.
+- **For the generic type only, the filename's extension names the type,** from a closed list of inert media: `.mp4 .m4v .mov .webm .gif .png .jpg .jpeg .webp .mp3 .m4a .wav .ogg`. New uploads store it. Existing rows are served and listed with it, with no migration.
+- **Unchanged:** a declared specific type is never overridden, nothing executable (`.html`, `.svg`) or unknown (`.ply`) is promoted, and `nosniff` stays.
+- Tests: `TestFileMediaTypes` in `registry/test_registry.py`; the two behaviour tests fail without the change. An inline player in the web UI is the follow-up on the same ticket.
+
 ## 2026-12-09 — A service token is a viewer of its groups unless promoted
 
 - **A service token's groups now come from `group_services`, each with a role** (doc 752 §6 step 3, task 1763). It used to be an editor of every group that held its device, so any service could create records in `core`, or in any group its host was in, with nobody named. It is now a `viewer` there. A viewer reads and comments, and creates or changes nothing. Device tokens are unchanged.
