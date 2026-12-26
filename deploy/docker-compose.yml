@@ -126,6 +126,9 @@ services:
       AUTH_SECRET: "${AUTH_SECRET:?set AUTH_SECRET in the env file: openssl rand -hex 32}"
       # Unset, the login cookie is Secure when the request came over HTTPS (#1010).
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-}
+      # Speech to text for the composers (#1507). Unset, no mic is shown.
+      VOICE_URL: ${VOICE_URL:-}
+      VOICE_HINT: ${VOICE_HINT:-}
       NODE_ENV: production
     ports:
       - "${CONSOLE_PORT:-3010}:3000"

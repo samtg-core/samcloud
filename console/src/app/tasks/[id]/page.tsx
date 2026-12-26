@@ -8,6 +8,7 @@ import { use, useCallback, useEffect, useState } from 'react';
 import { Markdown } from '@/components/Markdown';
 import { fmtLocal } from '@/lib/time';
 import { AttachButton } from '@/components/AttachButton';
+import { MicButton } from '@/components/MicButton';
 
 interface Subtask { id: number; title: string; status: string; }
 interface TaskComment { id: number; author: string; body: string; created_at: string; session_fp?: string | null; home_thread_id?: number | null; }
@@ -225,6 +226,7 @@ export default function TaskPage({ params }: { params: Promise<{ id: string }> }
           linkTo={{ target_type: 'task', target_id: String(id) }}
           onInsert={(md) => setComment((c) => (c ? `${c} ${md}` : md))}
         />
+        <MicButton onText={(text) => setComment((c) => (c.trim() ? `${c.trimEnd()} ${text}` : text))} />
       </section>
 
       <div className="text-xs text-zinc-600">

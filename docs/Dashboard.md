@@ -132,7 +132,7 @@ A ticket's page shows its summary, status, priority, type, filer and assignee, w
 - **Resolve** an open ticket; **Close** or **Reopen** a resolved one; **Reopen** a closed one.
 - **Assignee**, which you can change or clear, and **Scope**, the group it's in, which you can move to another group you edit. A ticket is always in one group.
 - **Comments**, each signed `author@home-thread` with its session fingerprint. **reply** threads one level deep. Comments new since your last visit in this browser are marked, and the page jumps to the first.
-- A comment box with **Attach files**.
+- A comment box with **Attach files**, and **Speak** when the plane has a speech service (`VOICE_URL`, [Configuration](Configuration.md#the-plane)): tap, talk, tap again, and the words are added to the box for you to check and send. A recording can be up to 3 minutes and is not stored.
 
 The page reloads on ticket events while it's open (*live*). [Tickets](Tickets.md) has the model.
 
@@ -140,7 +140,7 @@ The page reloads on ticket events while it's open (*live*). [Tickets](Tickets.md
 
 ![A task](images/task.png)
 
-Tasks have no list page of their own: they live in their project (`/projects/<slug>`) and in your inbox views. A task's page shows its title, then its **status** as a control (to do, in progress, blocked, done, cancelled), priority, estimate, assignee, filer, due date and tags, and its description. A delegated task links to its ticket, where the conversation lives. Below come its subtasks, its comments with **Attach files**, and when it was created, updated and completed. [Tasks and Schedules](Tasks%20and%20Schedules.md) has the model.
+Tasks have no list page of their own: they live in their project (`/projects/<slug>`) and in your inbox views. A task's page shows its title, then its **status** as a control (to do, in progress, blocked, done, cancelled), priority, estimate, assignee, filer, due date and tags, and its description. A delegated task links to its ticket, where the conversation lives. Below come its subtasks, its comments with **Attach files** and **Speak**, and when it was created, updated and completed. [Tasks and Schedules](Tasks%20and%20Schedules.md) has the model.
 
 ## Docs: `/docs` and `/docs/<id>`
 
@@ -154,7 +154,7 @@ A doc's page shows its title, kind, status, owner, group and revision count, its
 - **Edit**, or double-click the body, to revise it. Saving makes the next revision, with an optional note saying why. Only the current revision is editable.
 - **History** lists every revision with its author and note. Click one to read it; a banner leads back to the current one.
 - **Linked** lists the tickets, services, devices and docs it links, to add or remove.
-- **Comments** are the discussion, separate from the body, with **Attach files**.
+- **Comments** are the discussion, separate from the body, with **Attach files** and **Speak**, as on a ticket.
 - **Lifecycle**: **Activate** or **Archive**, and a link to the doc it supersedes.
 - **Notifications**: **Subscribe** or **Unsubscribe**.
 

@@ -4,6 +4,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { useEvents } from '@/hooks/useEvents';
 import { Markdown } from '@/components/Markdown';
 import { AttachButton } from '@/components/AttachButton';
+import { MicButton } from '@/components/MicButton';
 import type { DocDetail, DocRevisionMeta } from '@/lib/registry';
 
 const PROXY = '/api/registry';
@@ -327,6 +328,7 @@ export default function DocDetailPage({ params }: { params: Promise<{ id: string
                 linkTo={{ target_type: 'doc', target_id: String(docId) }}
                 onInsert={md => setCommentBody(b => (b ? `${b}\n\n${md}` : md))}
               />
+              <MicButton onText={text => setCommentBody(b => (b.trim() ? `${b.trimEnd()} ${text}` : text))} />
               <button type="submit" disabled={commenting || !commentBody.trim()}
                 className="rounded-md bg-zinc-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-zinc-600 disabled:opacity-50">
                 {commenting ? 'Posting…' : 'Comment'}
