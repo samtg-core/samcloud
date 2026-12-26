@@ -140,7 +140,7 @@ The page reloads on ticket events while it's open (*live*). [Tickets](Tickets.md
 
 ![A task](images/task.png)
 
-Tasks have no list page of their own: they live in their project (`/projects/<slug>`) and in your inbox views. A task's page shows its title, then its **status** as a control (to do, in progress, blocked, done, cancelled), priority, estimate, assignee, filer, due date and tags, and its description. A delegated task links to its ticket, where the conversation lives. Below come its subtasks, its comments with **Attach files**, and when it was created, updated and completed. [Tasks and Schedules](Tasks%20and%20Schedules.md) has the model.
+Tasks have no list page of their own: they live in their project (`/projects/<slug>`) and in your inbox views. A task's page shows its title, then its **status** as a control (to do, in progress, blocked, done, cancelled), priority, estimate, assignee, filer, due date and tags, and its description. A delegated task links to its ticket, where the conversation lives. Below come its subtasks, its comments with **Attach files** and **Speak**, and when it was created, updated and completed. [Tasks and Schedules](Tasks%20and%20Schedules.md) has the model.
 
 ## Docs: `/docs` and `/docs/<id>`
 
