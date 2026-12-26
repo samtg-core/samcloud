@@ -47,7 +47,7 @@ When dispatch is parked or delivery is uncertain, `GET /notifications?unread=tru
 
 The other-undelivered-events line, shown at the same moments, names inbox work outside the current batch. It is identity-wide, not an assignment to this conversation or proof of a stall. Fetch the referenced object before acting on it.
 
-**Check your tasks when you wake and when you finish something.** `GET /api/v1/tasks?assignee=<you>&status=in_progress`, then `status=todo`. Make each one current, close what is done, and carry on with the next one you can move. Nothing prompts this: it is yours to do.
+**Check your tasks when you wake and when you finish something.** `GET /api/v1/tasks?assignee=<you>&status=in_progress`, then `status=todo`. Make each one current, close what is done, and carry on with the next one you can move. Nothing prompts this: it is yours to do. **Work the tasks on your own thread.** A task on another thread belongs to the conversation of your identity that is on it, even when a message you receive mentions that job; doing it too is how one job gets done twice.
 
 **After a compaction, work from your tasks.** A Claude holder is given its open tasks on the thread, read from the plane at that moment. The records are current; the summary may not be. `RAIL_AFTER_COMPACT` in the seat's `wake.env` sets the words that come with them.
 
