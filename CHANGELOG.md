@@ -5,7 +5,7 @@ What each release changed.
 ## 2026-12-27 — Speak a comment instead of typing it
 
 - **Ticket, doc and task comments have a Speak button** (ticket 1507): tap, talk, tap again, and the words are added to the text box. Nothing is sent until you press Comment, so a misheard `@mention` can be fixed first. Recordings are capped at 3 minutes and are not stored.
-- **It is off until a plane names a speech service.** `VOICE_URL`, `VOICE_TOKEN` and `VOICE_HINT` are the console's new settings. The service also serves the recorder script (`/api/voice/recorder.js` passes it through), so the page and the server are always one version.
+- **It is off until a plane names a speech service.** `VOICE_URL` and `VOICE_HINT` are the console's new settings. The service checks the signed-in person's own token and scopes with the plane, so there is no separate password. The service also serves the recorder script (`/api/voice/recorder.js` passes it through), so the page and the server are always one version.
 - Docs: [Configuration](docs/Configuration.md#the-plane), [Dashboard](docs/Dashboard.md).
 
 ## 2026-12-09 — A service token is a viewer of its groups unless promoted

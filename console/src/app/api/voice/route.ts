@@ -41,8 +41,8 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'That recording is too long.' }, { status: 413 });
   }
 
-  const headers: Record<string, string> = { 'Content-Type': type };
-  if (process.env.VOICE_TOKEN) headers.Authorization = `Bearer ${process.env.VOICE_TOKEN}`;
+  // The person's own token: the service checks it, and its scopes, with the plane.
+  const headers: Record<string, string> = { 'Content-Type': type, Authorization: `Bearer ${session.apiToken}` };
   if (process.env.VOICE_HINT) headers['X-Voice-Hint'] = encodeURIComponent(process.env.VOICE_HINT);
   try {
     const res = await fetch(`${VOICE_URL}/transcribe`, { method: 'POST', headers, body: audio, cache: 'no-store' });
@@ -50,6 +50,9 @@ export async function POST(request: NextRequest) {
     if (res.ok) return NextResponse.json({ text: String(data.text || '').trim() });
     if (res.status === 413 || res.status === 422 || res.status === 400) {
       return NextResponse.json({ error: data.error || "Couldn't make out that recording." }, { status: res.status });
+    }
+    if (res.status === 403) {
+      return NextResponse.json({ error: "Your account doesn't have voice. Type it instead." }, { status: 403 });
     }
     console.error(`voice: the speech service answered ${res.status}`);
   } catch (error) {

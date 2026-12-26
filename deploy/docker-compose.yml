@@ -128,7 +128,6 @@ services:
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-}
       # Speech to text for the composers (#1507). Unset, no mic is shown.
       VOICE_URL: ${VOICE_URL:-}
-      VOICE_TOKEN: ${VOICE_TOKEN:-}
       VOICE_HINT: ${VOICE_HINT:-}
       NODE_ENV: production
     ports:
