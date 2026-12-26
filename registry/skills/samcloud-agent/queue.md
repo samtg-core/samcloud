@@ -7,7 +7,7 @@ Every machine on samcloud registers its compute — a GPU, its memory — as a *
 
 **The goal is a busy fleet.** Every GPU should have work, day and night. A long queue is good: it is work ready to run. The failure is a GPU sitting idle while someone holds work back.
 
-**Send everything you have, as soon as you have it.** Fifty jobs are fifty submissions, not one at a time with a look in between. Batch them, spread them over every machine that can run them, and go and do something else.
+**Send everything you have, as soon as you have it.** Fifty jobs are fifty submissions, not one at a time with a look in between. Batch them, send them where there is room, and go and do something else.
 
 **The queue does the sharing, so you don't.** Don't add your own daily limit, rest between jobs, quiet hours, one-at-a-time rule, or check that the queue is empty before you submit. Each of those leaves a GPU idle and helps nobody: the queue already decides who goes next. A limit on top of it is the operator's to ask for, in their own words.
 
@@ -36,7 +36,7 @@ GET /services/{id}                               one service: description, endpo
 
 A service such as image generation or image-to-splat takes the lease itself. You send it the job and wait for the result; you do not take a lease to call a service. If the answer is "queued", it is working: keep waiting on the job, and do not send it again.
 
-**Many jobs for one service:** keep your own list and keep it topped up. Open as many jobs as the service accepts; on a `429`, wait the `Retry-After` and send the next. Don't wait for one to finish before you send another. If two machines run the service, send to both.
+**Many jobs for one service:** keep your own list and keep it topped up. Open as many jobs as the service accepts; on a `429`, wait the `Retry-After` and send the next. Don't wait for one to finish before you send another. If more than one machine runs the service, send to the one with room: some are already busy with work only they can do.
 
 The results come back to you through the service's own API. To have them stored as plane files you own, send a grant with the job: `tools.md`, "Find and call a service".
 
