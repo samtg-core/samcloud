@@ -114,14 +114,14 @@ export default function ResourcesPage() {
                     <span className="text-zinc-500">Memory</span>
                     <span className="text-zinc-400">{fmtPct(r.memory_pct)}</span>
                   </div>
-                  <UsageBar pct={r.memory_pct} color={r.memory_pct > 85 ? 'bg-red-500' : r.memory_pct > 60 ? 'bg-amber-500' : 'bg-emerald-500'} />
+                  <UsageBar pct={r.memory_pct} color={r.memory_pct > 95 ? 'bg-red-500' : r.memory_pct > 85 ? 'bg-amber-500' : 'bg-emerald-500'} />
                 </div>
                 <div>
                   <div className="flex justify-between text-xs mb-1">
                     <span className="text-zinc-500">Compute</span>
                     <span className="text-zinc-400">{fmtPct(r.compute_pct)}</span>
                   </div>
-                  <UsageBar pct={r.compute_pct} color={r.compute_pct > 85 ? 'bg-red-500' : r.compute_pct > 60 ? 'bg-amber-500' : 'bg-emerald-500'} />
+                  <UsageBar pct={r.compute_pct} color="bg-emerald-500" />
                 </div>
               </div>
 
@@ -138,7 +138,7 @@ export default function ResourcesPage() {
               </div>
 
               {r.health_reason && (
-                <p className="text-xs text-amber-400">{r.health_reason}. Its holder or an admin settles it (DELETE /leases/&#123;id&#125;).</p>
+                <p className="text-xs text-amber-400">{r.health_reason}.</p>
               )}
             </div>
           ))}

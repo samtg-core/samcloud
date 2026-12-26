@@ -101,14 +101,16 @@ curl -s -H @"$H" "$API/resources/dashboard"                     # the dashboard'
 
 ### Health
 
-Health is worked out from the last stats push: the higher of memory use and compute use.
+Health says whether the machine is at risk, not how busy it is. It is worked out from memory use in the last stats push. Compute use is shown but never counts: a GPU at 100% is doing its job.
 
 | Health | When |
 |---|---|
-| green | 60% or less |
-| amber | over 60%, up to 85% |
-| red | over 85% |
+| green | memory at 85% or less |
+| amber | memory over 85%, up to 95%; or, on the dashboard, work is waiting and nothing is running |
+| red | memory over 95% |
 | grey | no stats yet, or none in the last 60 seconds |
+
+`GET /resources/dashboard` gives the cause of the second kind of amber in `health_reason`: either no lease is active while requests wait, or an expired lease nobody has settled is holding the memory.
 
 `available=true` returns resources that are not grey.
 

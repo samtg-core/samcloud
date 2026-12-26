@@ -12308,7 +12308,19 @@ curl -s "{public_url}/api/v1/auth/verify?scope=device:my-device" -H @<(printf 'A
 
 VALID_RESOURCE_TYPES = {"gpu", "cpu", "memory", "storage", "accelerator"}
 VALID_RESOURCE_STATUSES = {"online", "offline", "degraded", "reserved", "unknown"}
-RESOURCE_HEALTH_THRESHOLDS = {"green": 60, "amber": 85}  # percentage
+RESOURCE_HEALTH_THRESHOLDS = {"green": 85, "amber": 95}  # memory percentage
+
+
+def _utilisation_health(util: dict) -> str:
+    """How close the machine is to running out of memory. Compute use never counts:
+    a GPU at 100% is doing its job, and showing that as red taught agents to hold
+    work back (#1511)."""
+    mem_pct = (util or {}).get("memory_pct") or 0
+    if mem_pct > RESOURCE_HEALTH_THRESHOLDS["amber"]:
+        return "red"
+    if mem_pct > RESOURCE_HEALTH_THRESHOLDS["green"]:
+        return "amber"
+    return "green"
 
 
 def _normalise_resource(res: dict) -> dict:
@@ -12328,16 +12340,7 @@ def _normalise_resource(res: dict) -> dict:
     util = res.get("utilisation") or {}
     mem_pct = util.get("memory_pct", 0)
     comp_pct = util.get("compute_pct", 0)
-    peak = max(mem_pct, comp_pct)
-
-    if not res.get("last_stats"):
-        health = "grey"
-    elif peak > RESOURCE_HEALTH_THRESHOLDS["amber"]:
-        health = "red"
-    elif peak > RESOURCE_HEALTH_THRESHOLDS["green"]:
-        health = "amber"
-    else:
-        health = "green"
+    health = _utilisation_health(util) if res.get("last_stats") else "grey"
 
     # Check staleness
     if res.get("last_stats"):
@@ -12567,9 +12570,13 @@ def resources_dashboard(auth: Optional[AuthContext] = Depends(get_auth_optional)
         health, health_reason = norm.get("health", "grey"), None
         if unsettled["n"] and queued:
             health_reason = (f"{unsettled['n']} expired lease(s) holding {unsettled['mb']} MB, "
-                             f"unsettled, with {queued} waiting")
-            if health != "red":
-                health = "amber"
+                             f"unsettled, with {queued} waiting. Its holder or an admin settles it "
+                             "(DELETE /leases/{id})")
+        elif queued and not (lease_count and lease_count["n"]):
+            # The opposite of busy, and the one worth seeing: work waits and nothing runs.
+            health_reason = f"Idle with {queued} waiting: no lease is active, so nothing is running"
+        if health_reason and health != "red":
+            health = "amber"
 
         # Stale check for display
         last_stats_display = "never"
@@ -12674,13 +12681,7 @@ def push_resource_stats(resource_id: str, req: ResourceStats, auth: AuthContext 
     # Compute normalised health for response
     mem_pct = util.get("memory_pct", 0)
     comp_pct = util.get("compute_pct", 0)
-    peak = max(mem_pct, comp_pct)
-    if peak > 85:
-        health = "red"
-    elif peak > 60:
-        health = "amber"
-    else:
-        health = "green"
+    health = _utilisation_health(util)
 
     event_bus.emit("resource.stats", resource_id,
                    {"resource_id": resource_id, "memory_pct": mem_pct,

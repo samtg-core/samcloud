@@ -219,6 +219,31 @@ def test_dashboard_flags_an_unsettled_hold_lease_with_a_queue_behind_it(client, 
     assert after['queued'] == 0 and after['leases'] == 1
 
 
+@pytest.mark.parametrize('mem,comp,want', [
+    (66, 100, 'green'),      # flat out: a GPU doing its job (#1511)
+    (90, 0, 'amber'),
+    (97, 5, 'red'),
+])
+def test_health_is_memory_risk_and_never_compute(client, resource, mem, comp, want):
+    r = client.post(resource + '/stats', json={
+        'memory_used_mb': mem * 10, 'memory_total_mb': 1000, 'compute_pct': comp})
+    assert r.status_code == 200, r.text
+    assert r.json()['normalised']['health'] == want
+    assert client.get(resource).json()['normalised']['health'] == want
+    assert _dash(client)['health'] == want
+
+
+def test_dashboard_flags_an_idle_resource_with_work_waiting(client, resource):
+    """#1511: busy is fine; waiting work with nothing running is the thing to see."""
+    running = lease(client, resource, memory_mb=1000, service_id=None)
+    lease(client, resource, memory_mb=500, wait_s=600, service_id=None)
+    assert _dash(client)['health_reason'] is None           # a queue behind a running job is healthy
+    db.execute("UPDATE leases SET status='released' WHERE id=?", (running['lease_id'],))  # no promotion ran
+    idle = _dash(client)
+    assert idle['leases'] == 0 and idle['queued'] == 1
+    assert idle['health'] == 'amber' and 'Idle with 1 waiting' in idle['health_reason']
+
+
 def test_dashboard_never_flags_a_free_resource(client, resource):
     holder = lease(client, resource, memory_mb=800, service_id=None)
     backdate(holder['lease_id'])
