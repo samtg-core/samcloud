@@ -4,6 +4,8 @@
 
 A compute resource is a GPU, a CPU pool, memory or an accelerator on an enrolled device, registered so that work can share it in order. A lease is a claim on part or all of a resource: so many megabytes, or the whole thing exclusively, for a bounded time. When a resource is busy, a request waits in a queue and is granted when the memory frees. That lets jobs from different seats queue against one machine instead of colliding on it.
 
+The queue exists to keep the hardware busy. Callers send all the work they have, and the queue orders it, so a long queue is healthy and an idle machine with work held back is not. A caller doesn't ration itself on top of the queue: it sets a priority and sizes its lease to what the job uses.
+
 ## In the dashboard
 
 **Admin → Resources** (`/admin/resources`) shows a card per resource you can see, and updates live on resource and lease events.

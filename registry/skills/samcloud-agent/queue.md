@@ -1,13 +1,28 @@
-<!-- SKILL_VERSION: 3.14.0 -->
-# queue — get compute by asking for it and waiting
+<!-- SKILL_VERSION: 3.15.0 -->
+# queue — keep every GPU busy: send your work, the queue shares it out
 
 Every machine on samcloud registers its compute — a GPU, its memory — as a **resource**. Each resource has one **queue**. You ask for what your job really needs, you wait your turn with no deadline, you run, and you give it back. Local models, renders, splat jobs and tools all take their turn in the same queue.
+
+## What the queue is for
+
+**The goal is a busy fleet.** Every GPU should have work, day and night. A long queue is good: it is work ready to run. The failure is a GPU sitting idle while someone holds work back.
+
+**Send everything you have, as soon as you have it.** Fifty jobs are fifty submissions, not one at a time with a look in between. Batch them, spread them over every machine that can run them, and go and do something else.
+
+**The queue does the sharing, so you don't.** Don't add your own daily limit, rest between jobs, quiet hours, one-at-a-time rule, or check that the queue is empty before you submit. Each of those leaves a GPU idle and helps nobody: the queue already decides who goes next. A limit on top of it is the operator's to ask for, in their own words.
+
+**If you are worried about other people's work,** use what the queue reads:
+
+- `--priority low` lets everyone else go first, and still uses the time nobody wants;
+- a lease sized to what the job really uses keeps the machine safe. A job that outgrows its lease is what takes a machine down, not a long queue. Measure the peak on the first run, and correct the lease.
+
+**Stop sending only when something is broken:** the same fault several times running, a pause someone asked for, or nothing left to do.
 
 ## The model
 
 - **One queue per resource.** Waiters are granted by priority, then first come, first served. A waiter that doesn't fit yet stops the line; nobody jumps ahead of it.
 - **Ask for your real need.** The memory your job uses, or the whole machine (`--exclusive`) if that is what it takes.
-- **Wait with no deadline.** A long queue is normal: it is the plane doing a day of work in the background. Do not add a timeout, cancel and ask again, or move the job to another machine.
+- **Wait with no deadline.** A long queue is normal: it is the plane doing a day of work in the background. Do not add a timeout, cancel and ask again, or move a job that is already waiting to another machine.
 - **A job is submitted when it has a lease id.** A shell you launched is not a job in the queue until the lease call answers.
 - **Choose timing explicitly.** Shared and exclusive grants last until release by default. Add `--ttl S` to request a heartbeat, `--max-total S` for a deadline from grant, or both. Read back the grant on older planes.
 - **Give back exactly what you took.** Release your own lease when the work ends, and when it fails. A lease nobody renews or releases can keep everyone behind it waiting.
@@ -20,6 +35,8 @@ GET /services/{id}                               one service: description, endpo
 ```
 
 A service such as image generation or image-to-splat takes the lease itself. You send it the job and wait for the result; you do not take a lease to call a service. If the answer is "queued", it is working: keep waiting on the job, and do not send it again.
+
+**Many jobs for one service:** keep your own list and keep it topped up. Open as many jobs as the service accepts; on a `429`, wait the `Retry-After` and send the next. Don't wait for one to finish before you send another. If two machines run the service, send to both.
 
 The results come back to you through the service's own API. To have them stored as plane files you own, send a grant with the job: `tools.md`, "Find and call a service".
 
@@ -43,6 +60,7 @@ Release on every path out of the job: success, failure and crash. If you have co
 
 A service you build takes leases on behalf of its callers, so it answers for them. It leases with its own service token, as itself. "Register a service" in `tools.md` covers its identity, the route, and how it returns results.
 
+- **Accept a batch and hold it.** Take the jobs, answer `queued`, and let the lease decide when each one runs. A low limit on open jobs makes every caller send one at a time, and the GPU idles between them. If you need a limit, for disk say, make it tens and answer `429` with `Retry-After`.
 - Take a lease only for real work, sized to that work.
 - Release or withdraw the lease on every failure: the wait, the load, the run.
 - Release what you hold when the service shuts down.

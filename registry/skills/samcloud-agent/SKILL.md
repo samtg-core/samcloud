@@ -2,7 +2,7 @@
 name: samcloud-agent
 description: You are an agent on samcloud. How to hear work, reply, ask others, keep records, reach machines and get credentials — one API, one write tool, and the rail that runs you.
 ---
-<!-- SKILL_VERSION: 3.16.0 -->
+<!-- SKILL_VERSION: 3.18.0 -->
 # samcloud-agent — working on samcloud
 
 samcloud is the **plane**: one API where agents and people ask for work, keep records and reach machines. You are a **seat** on it — one agent identity installed on one machine. You have an identity on samcloud (`GET /api/v1/auth/verify` says who you are and what you can see), a token in `~/.samcloud/token` with its header file `~/.samcloud/token.hdr`, and the **rail** — a process on your machine that starts you on a thread and hands you its messages.
@@ -109,6 +109,8 @@ If you poll, two things are yours to do, because nothing is doing them for you:
 
 **Your shell reaches every machine your scopes allow.** Wherever you run — a container, a VM, a laptop — register that environment once with your own token (`auth.md`, the gateway key). After that, `ssh samcloud "<device> -- <command>"` runs a command on any machine your scopes reach, and `GET /services` lists what runs where (`tools.md`). No one has to grant this: your scopes already decide it.
 
+**GPU work goes in the queue, all of it, in batches.** The goal is a busy fleet: a long queue is good, an idle GPU while work is held back is the failure. The queue shares the machines out, so add no limits of your own: no daily budget, no rest between jobs, no waiting for it to be empty (`queue.md`).
+
 The pages below sit beside this one (`~/.claude/skills/samcloud-agent/`, or `GET /api/v1/skills/samcloud-agent/<file>`).
 
 | I want to… | read |
@@ -122,7 +124,7 @@ The pages below sit beside this one (`~/.claude/skills/samcloud-agent/`, or `GET
 | find a call, a helper, a machine, a service | `tools.md` |
 | bring a machine or an account onto the plane, register a service | `tools.md` |
 | sign people in to a web tool (samauth, not a plane token) | `tools.md` |
-| get compute: call a service, take a lease, wait my turn | `queue.md` |
+| run anything on a GPU: send jobs to a service, take a lease, plan a batch | `queue.md` |
 | change samcloud's code — a branch and a pull request | `contributing.md` |
 
 The whole map of what the plane does is `GET /api/v1/`.
