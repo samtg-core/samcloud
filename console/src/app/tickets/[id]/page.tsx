@@ -5,6 +5,7 @@ import { useEvents } from '@/hooks/useEvents';
 import { Markdown } from '@/components/Markdown';
 import { fmtLocal } from '@/lib/time';
 import { AttachButton } from '@/components/AttachButton';
+import { MicButton } from '@/components/MicButton';
 import { useScopeGroups } from '@/lib/useScopeGroups';
 
 /** "active now" under 3 minutes; otherwise a compact age. */
@@ -335,6 +336,7 @@ export default function TicketDetailPage({ params }: { params: Promise<{ id: str
           linkTo={{ target_type: 'ticket', target_id: String(ticketId) }}
           onInsert={md => setCommentBody(b => (b ? `${b}\n\n${md}` : md))}
         />
+        <MicButton onText={text => setCommentBody(b => (b.trim() ? `${b.trimEnd()} ${text}` : text))} />
         <button type="submit" disabled={commenting || !commentBody.trim()}
           className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50">
           {commenting ? 'Posting...' : 'Comment'}
