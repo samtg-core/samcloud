@@ -140,6 +140,19 @@ func isSpace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
+// A bare device is an intentional interactive route. Extra words without
+// the separator would be discarded and leave scripted callers in a shell.
+func deviceUsage(flags []string, hadDelim bool) (string, int) {
+	if hadDelim || len(flags) == 0 {
+		return "", 0
+	}
+	const usage = "usage: <device> for a shell, <device> -- <command> for a remote command"
+	if len(flags) == 1 && (flags[0] == "--help" || flags[0] == "-h") {
+		return usage, 0
+	}
+	return "gateway: missing command separator (" + usage + ")", 2
+}
+
 // handleCommand dispatches one directive. interactiveMode is true when called
 // from the menu loop (failures print and return to the menu) and false for a
 // non-interactive SSH_ORIGINAL_COMMAND (failures exit the process non-zero, so
@@ -187,6 +200,17 @@ func handleCommand(username, device, cmd string, interactiveMode bool) {
 		showHelp(username, device)
 
 	default:
+		if message, code := deviceUsage(flags, hadDelim); message != "" {
+			if code == 0 {
+				fmt.Println(message)
+			} else {
+				fmt.Fprintln(os.Stderr, message)
+				if !interactiveMode {
+					os.Exit(code)
+				}
+			}
+			return
+		}
 		// Try to route to a device (optionally running a one-off command)
 		routeTo(username, device, target, remoteCmd, interactiveMode)
 	}
@@ -586,6 +610,7 @@ func showStatus(username string, jsonOut bool) {
 func showHelp(username, device string) {
 	fmt.Println("\n  samcloud gateway commands:")
 	fmt.Println("    <device-id>          Open an interactive shell on a device (e.g. 'box-1')")
+	fmt.Println("    <device-id> --help   Show device command syntax without opening a shell")
 	fmt.Println("    <device-id> -- <cmd> Run one command on the device, capture stdout,")
 	fmt.Println("                         propagate its exit code (non-interactive)")
 	fmt.Println("    devices [--json]     List accessible targets")

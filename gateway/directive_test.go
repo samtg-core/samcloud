@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestSplitDirective(t *testing.T) {
 	cases := []struct {
@@ -22,6 +25,24 @@ func TestSplitDirective(t *testing.T) {
 		if d != c.directive || r != c.remote || h != c.hadDelim {
 			t.Errorf("splitDirective(%q) = (%q, %q, %v), want (%q, %q, %v)",
 				c.in, d, r, h, c.directive, c.remote, c.hadDelim)
+		}
+	}
+}
+
+func TestDeviceUsage(t *testing.T) {
+	for _, tc := range []struct {
+		input   string
+		handled bool
+		exit    int
+	}{
+		{"host --help", true, 0}, {"host -h", true, 0},
+		{"host uptime", true, 2}, {"host --unknown", true, 2}, {"host --help more", true, 2},
+		{"host", false, 0}, {"host -- program --help", false, 0}, {"host --\nscript", false, 0},
+	} {
+		directive, _, delim := splitDirective(tc.input)
+		msg, status := deviceUsage(strings.Fields(directive)[1:], delim)
+		if (msg != "") != tc.handled || status != tc.exit {
+			t.Errorf("%q: received %q status %d", tc.input, msg, status)
 		}
 	}
 }
