@@ -235,6 +235,7 @@ import caddy
 import enrollment
 import authorized_keys
 import forward
+import bigstore
 from events import bus as event_bus
 
 
@@ -736,6 +737,25 @@ async def lifespan(app: FastAPI):
                 print(f"[registry] dark-watch error (non-fatal): {e}")
             await asyncio.sleep(interval)
     asyncio.create_task(_dark_watch_bg())
+
+    # Large files move to a bigger disk after they are uploaded (doc 1486). In a worker thread:
+    # a pass sends gigabytes. Nothing runs unless the store is configured and a group is named.
+    async def _big_files_bg():
+        interval = int(os.environ.get("REGISTRY_BIG_INTERVAL", "600"))
+        last_error = None
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                r = await asyncio.to_thread(bigstore.move_pass, big, blobs)
+            except Exception as e:
+                r = {"moved": 0, "bytes": 0, "error": f"{type(e).__name__}: {e}"}
+            if r["moved"]:
+                print(f"[registry] Large files: moved {r['moved']} ({r['bytes'] // (1 << 20)} MB)")
+            if r["error"] != last_error:             # said when it changes, not every pass
+                print(f"[registry] Large files: {r['error'] or 'the store answers again'}")
+                last_error = r["error"]
+    if big.on and big.groups:
+        asyncio.create_task(_big_files_bg())
 
     # Task scheduler (doc 161 §5, task 596): fires due schedules into
     # assignee inboxes. The plane is the durable timer — survives seat
@@ -13975,6 +13995,7 @@ class _LocalBlobStore:
 
 
 blobs = _LocalBlobStore(FILE_ROOT)
+big = bigstore.BigStore.from_env()      # large files on a bigger disk (doc 1486); off unless configured
 
 
 def _file_type_ok(content_type: str) -> bool:
@@ -14044,6 +14065,7 @@ def _can_see_file(auth: AuthContext, f: dict) -> bool:
 
 def _file_view(f: dict) -> dict:
     f = dict(f)
+    f.pop("store", None)                             # where the bytes sit is the plane's business (doc 1486)
     f["url"] = f"/api/v1/files/{f['id']}/raw"
     # A ready embed (#1146): the same canonical bearer-auth form the console's
     # Attach button writes, so a seat pastes it instead of a host path. An
@@ -14331,15 +14353,25 @@ def get_file(file_id: int, auth: AuthContext = Depends(get_auth)):
 
 
 @app.get("/api/v1/files/{file_id}/raw")
-def get_file_raw(file_id: int, auth: AuthContext = Depends(get_auth)):
+def get_file_raw(file_id: int, request: Request, auth: AuthContext = Depends(get_auth)):
     """Serve the blob with its declared type. Never sniffed, so no execution surface."""
     f = db.query_one("SELECT * FROM files WHERE id = ?", (file_id,))
     if not f:
         raise HTTPException(404, f"File {file_id} not found")
     if not _can_see_file(auth, f):
         raise HTTPException(404, "File not found")
+    stored = None
     if not blobs.stat(f["sha256"]):
-        raise HTTPException(410, "Blob missing from store")
+        if not (big.on and bigstore.holds(f["sha256"])):
+            raise HTTPException(410, "Blob missing from store")
+        try:
+            stored = big.open(f["sha256"], request.headers.get("range"))
+        except bigstore.Unavailable as exc:
+            raise HTTPException(
+                503, f"this file is on the large-file store, which can't be reached right now ({exc}). "
+                     "Smaller files are unaffected.", headers={"Retry-After": "60"}) from exc
+        if stored[0] == 404:
+            raise HTTPException(410, "Blob missing from store")
     safe = f["name"].replace('"', "")
     try:
         disposition = f'inline; filename="{safe}"'
@@ -14350,6 +14382,13 @@ def get_file_raw(file_id: int, auth: AuthContext = Depends(get_auth)):
         from urllib.parse import quote
         ascii_name = safe.encode("ascii", "replace").decode().replace("?", "_")
         disposition = f'inline; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(safe)}'
+    headers = {"Content-Disposition": disposition,
+               "X-Content-Type-Options": "nosniff",
+               "Cache-Control": "private, max-age=3600"}
+    if stored:                                       # passed through chunk by chunk, with the caller's own Range
+        status, extra, chunks = stored
+        return StreamingResponse(chunks, status_code=status, media_type=f["content_type"],
+                                 headers={**headers, **extra, "Accept-Ranges": "bytes"})
     # FileResponse, not Response(content=...): it streams off the volume, so
     # serving a 1 GB capture costs one buffer rather than a 1 GB allocation in
     # a 7.7 GB VM (#889). Content-Disposition is passed in rather than via
@@ -14358,9 +14397,7 @@ def get_file_raw(file_id: int, auth: AuthContext = Depends(get_auth)):
     return FileResponse(
         blobs.path(f["sha256"]),
         media_type=f["content_type"],
-        headers={"Content-Disposition": disposition,
-                 "X-Content-Type-Options": "nosniff",
-                 "Cache-Control": "private, max-age=3600"})
+        headers=headers)
 
 
 @app.patch("/api/v1/files/{file_id}")
@@ -14411,6 +14448,12 @@ def delete_file(file_id: int, auth: AuthContext = Depends(get_auth)):
     # de-duplication means two files can share one sha256.
     if not db.query_one("SELECT 1 FROM files WHERE sha256 = ?", (f["sha256"],)):
         blobs.delete(f["sha256"])
+        # By size as well as by mark: the same bytes uploaded again after a move have an unmarked row.
+        if big.on and (f.get("store") == "big" or f["bytes"] >= big.min_bytes):
+            try:
+                big.delete(f["sha256"])
+            except bigstore.Unavailable as exc:      # the file is gone for everyone; its bytes wait to be cleared
+                db.audit(auth.identity(), "file.blob_left", str(file_id), {"sha256": f["sha256"], "why": str(exc)})
     return {"status": "deleted", "id": file_id}
 
 
