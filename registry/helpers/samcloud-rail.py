@@ -73,7 +73,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-RAIL_VERSION = "3.21.0"   # Tasks come back after a compaction; a running holder is not told its siblings (tasks 2304, 2305).
+RAIL_VERSION = "3.21.1"   # A task notice names the field that holds the brief (ticket 1451).
 
 # ── config ───────────────────────────────────────────────────────────────────
 
@@ -1166,7 +1166,10 @@ def _digest(rows: list, tail: bool = True) -> tuple:
         lines = [head] + ([b] if b else [])
         if not b and r.get("read_object"):
             title = str(p.get("title") or p.get("summary") or "")[:240]
-            lines.append((f"{title} — " if title else "") + r["read_object"])
+            # Name the field: a seat that looked for `body` found none and
+            # gave up on a job whose brief was there all along (task 2758).
+            brief = " (the brief is in `detail`)" if r.get("task_id") is not None else ""
+            lines.append((f"{title} — " if title else "") + r["read_object"] + brief)
         for tc in (p.get("thread_tail") or [])[:3] if tail else []:
             tb = str(tc.get("body") or "").strip()
             who = _author_label(tc.get("author"), tc.get("session_fp"), tc.get("home_thread_id"))

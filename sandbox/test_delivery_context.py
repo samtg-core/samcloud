@@ -32,6 +32,13 @@ with tempfile.TemporaryDirectory() as td:
     running = rail.continue_prompt("thread-18", [record, comment])
     assert sibling not in running and pending not in running
     assert record["read_object"] in running and comment["payload"]["body"] in running
+    # A task's pointer names the field that holds its text; a doc's does not.
+    assigned = {**record, "id": 4, "doc_id": None, "task_id": 7, "event_type": "task.assigned",
+                "read_object": "GET /api/v1/tasks/7", "payload": {"title": "check the list", "assignee": "reviewer"}}
+    named = "check the list — GET /api/v1/tasks/7 (the brief is in `detail`)"
+    assert named in rail.wake_prompt("thread-18", [assigned], True)
+    assert named in rail.continue_prompt("thread-18", [assigned])
+    assert "`detail`" not in rail.continue_prompt("thread-18", [record])
     no_siblings = {**comment, "siblings_text": ""}
     assert "Other open conversations" not in rail.wake_prompt("thread-18", [no_siblings], False)
     publish = {**record, "id": 3, "event_type": "doc.published"}
@@ -56,6 +63,10 @@ with tempfile.TemporaryDirectory() as td:
     assert len(emitted) == 1 and sibling not in emitted[0] and pending not in emitted[0]
     assert record["read_object"] in emitted[0]
     assert comment["payload"]["body"] in emitted[0]
+    assert "`detail`" not in emitted[0]
+    ns.update(IDENTITY="reviewer", groups={"thread-18": [assigned]})
+    exec(compile(ast.Module(body=[render], type_ignores=[]), "subscriber-render", "exec"), ns)
+    assert named in emitted[-1]
     ns["_obj"] = lambda r: "task 7" if r.get("task_id") else "doc 386"
     ns["_held"] = lambda key: None
     latest = {"id": 3, "actor": "peer", "task_id": 7, "event_type": "task.commented",

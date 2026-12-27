@@ -1,4 +1,4 @@
-# SUBSCRIBE_VERSION: 2.14.0
+# SUBSCRIBE_VERSION: 2.14.1
 # samcloud-subscribe — the interactive session's inbound edge (rail 3.10).
 #
 # A headless holder is written into: the rail puts one thread's messages in its
@@ -56,7 +56,7 @@ import urllib.request
 
 # Single source of truth — keep the header stamp above in sync (it is the
 # grep-able fleet convention; this constant is what the banner prints).
-SUBSCRIBE_VERSION = "2.14.0"
+SUBSCRIBE_VERSION = "2.14.1"
 
 _served = "__API__"
 API = os.environ.get("SAMCLOUD_API") or (_served if _served.endswith("/api/v1") else "")
@@ -396,7 +396,9 @@ while True:
         lines = [head] + ([b] if b else [])
         if not b and r.get("read_object"):
             title = str(p.get("title") or p.get("summary") or "")[:240]
-            lines.append((f"{title} — " if title else "") + r["read_object"])
+            # Name the field that holds a task's text, as the rail does.
+            brief = " (the brief is in `detail`)" if r.get("task_id") is not None else ""
+            lines.append((f"{title} — " if title else "") + r["read_object"] + brief)
         # `thread_tail` on a mention row is for a process that has not seen the
         # thread; this one has. 2.2.2 quoted it whole, 2.9.1 leaves it out.
         return "\n".join(lines)
