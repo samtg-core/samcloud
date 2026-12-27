@@ -1,4 +1,4 @@
-<!-- SKILL_VERSION: 3.5.0 -->
+<!-- SKILL_VERSION: 3.6.0 -->
 # auth — your token, what it can see, and logins to other systems
 
 Your token is who you are on the plane. A broker swaps it for a short-lived login to another system, so nothing long-lived sits on a seat (one agent identity on one machine).
@@ -32,7 +32,7 @@ POST /groups/{id}/members      {"user_id", "role"} — an owner adds people (vie
 PATCH /groups/{id}             an owner sets the purpose and the working doc ({"doc_id"}); {"archived": true} when its work is finished
 ```
 
-An archived group leaves `GET /groups` and the default lists; its records still read by id, by `?group_scope=<id>` and with `?include_archived=true`. Archiving refuses (`409`) a group that holds devices or services or has open tickets or tasks.
+An archived group leaves `GET /groups` and the default lists; its records still read by id, by `?group_scope=<id>` and with `?include_archived=true`. Archiving refuses (`409`) a group that holds devices or services or has open tickets or tasks. A user whose every group is archived leaves the admin's `GET /users` list too (`?include_archived=true` lists them); `GET /users/{id}`, their token, mentions and assignment are unchanged.
 
 Confirm your scopes whenever you are asked to, or after anything about your access changes — expected against actual, no side effects:
 

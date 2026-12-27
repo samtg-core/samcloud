@@ -98,3 +98,71 @@ def test_only_an_owner_archives(client):
     _finish(client, tid, kid)
     seat = user(client, "eval-viewer", {"eval-o-r1": "editor"})
     assert seat.patch("/api/v1/groups/eval-o-r1", json={"archived": True}).status_code == 403
+
+
+# --- users whose every group is archived leave the default user list -----------
+
+def _uid(name):
+    return db.query_one("SELECT id FROM users WHERE username = ?", (name,))["id"]
+
+
+def _archive(c, gid):
+    r = c.patch(f"/api/v1/groups/{gid}", json={"archived": True})
+    assert r.status_code == 200, r.text
+
+
+def test_a_user_with_only_archived_groups_leaves_the_default_user_list(client):
+    for g in ("eval-u-r1", "eval-u-r2", "team-live"):
+        assert client.post("/api/v1/groups", json={"id": g, "name": g}).status_code == 200
+    gone = user(client, "eval-u-seat", {"eval-u-r1": "editor", "eval-u-r2": "viewer"})
+    user(client, "eval-u-mixed", {"eval-u-r1": "editor", "team-live": "viewer"})
+    user(client, "eval-u-nogroup", {})
+    assert client.post("/api/v1/users", json={"username": "eval-u-admin", "password": "test-pw", "role": "admin",
+                                              "scopes": ["group:eval-u-r1"]}).status_code == 200
+    # a membership row alone (no stored scope) counts the same as a scope
+    assert client.post("/api/v1/users", json={"username": "eval-u-rowonly", "password": "test-pw",
+                                              "role": "agent"}).status_code == 200
+    assert client.post("/api/v1/groups/eval-u-r2/members",
+                       json={"user_id": _uid("eval-u-rowonly"), "role": "viewer"}).status_code == 200
+    everyone = {"eval-u-seat", "eval-u-mixed", "eval-u-nogroup", "eval-u-admin", "eval-u-rowonly"}
+
+    def names(q=""):
+        return {u["username"] for u in client.get("/api/v1/users" + q).json()}
+
+    _archive(client, "eval-u-r1")
+    assert everyone <= names()                      # one of two groups archived: nobody hidden yet
+    _archive(client, "eval-u-r2")
+
+    assert everyone - names() == {"eval-u-seat", "eval-u-rowonly"}
+    assert everyone <= names("?include_archived=true")
+
+    # hidden means "not in the default list": the id still answers, and so does the seat's own token
+    uid = _uid("eval-u-seat")
+    got = client.get(f"/api/v1/users/{uid}")
+    assert got.status_code == 200 and {g["id"] for g in got.json()["groups"]} == {"eval-u-r1", "eval-u-r2"}
+    assert [u["username"] for u in gone.get("/api/v1/users").json()] == ["eval-u-seat"]
+    assert gone.get("/api/v1/auth/verify").status_code == 200
+    roster = client.get("/api/v1/groups/eval-u-r1").json()["members"]
+    assert "eval-u-seat" in {m["username"] for m in roster}
+
+    # restoring one group brings its users back with no other step
+    assert client.patch("/api/v1/groups/eval-u-r2", json={"archived": False}).status_code == 200
+    assert everyone <= names()
+
+
+def test_a_scope_or_a_machine_keeps_a_user_listed_when_its_groups_are_archived(client):
+    assert client.post("/api/v1/groups", json={"id": "eval-k-r1", "name": "eval-k-r1"}).status_code == 200
+    user(client, "eval-k-plain", {"eval-k-r1": "viewer"})
+    user(client, "eval-k-owner", {"eval-k-r1": "viewer"})
+    user(client, "eval-k-maker", {"eval-k-r1": "viewer"})
+    for name, extra in (("eval-k-device", "device:some-box"), ("eval-k-ghost", "group:never-made")):
+        assert client.post("/api/v1/users", json={"username": name, "password": "test-pw", "role": "user",
+                                                  "scopes": ["group:eval-k-r1", extra]}).status_code == 200
+    db.execute("INSERT INTO devices (id, name, hostname, owner_id) VALUES ('k-box', 'k-box', 'k-box', ?)",
+               (_uid("eval-k-owner"),))
+    db.execute("INSERT INTO services (id, name, device_id, created_by) VALUES ('k-box/svc', 'svc', 'k-box', ?)",
+               (f"user:{_uid('eval-k-maker')}",))
+    _archive(client, "eval-k-r1")
+    listed = {u["username"] for u in client.get("/api/v1/users").json()}
+    assert "eval-k-plain" not in listed
+    assert {"eval-k-owner", "eval-k-maker", "eval-k-device", "eval-k-ghost"} <= listed
