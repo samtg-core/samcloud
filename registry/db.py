@@ -50,6 +50,8 @@ def _migrate(conn):
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(files)")}
     if "uploaded_by" not in cols:
         conn.execute("ALTER TABLE files ADD COLUMN uploaded_by TEXT")
+    if "store" not in cols:                          # doc 1486: 'big' when the bytes are on the large store
+        conn.execute("ALTER TABLE files ADD COLUMN store TEXT")
     conn.commit()
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(devices)").fetchall()}
 

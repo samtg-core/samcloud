@@ -75,6 +75,11 @@ services:
       CADDY_ADMIN_PORT: "2019"
       CADDYFILE_PATH: /data/Caddyfile
       FORWARD_SSH_HOST: sshd
+      # Large files on a bigger disk (doc 1486). Off while the URL is empty.
+      REGISTRY_BIG_URL: "${REGISTRY_BIG_URL:-}"
+      REGISTRY_BIG_TOKEN_FILE: "${REGISTRY_BIG_TOKEN_FILE:-}"
+      REGISTRY_BIG_GROUPS: "${REGISTRY_BIG_GROUPS:-}"
+      REGISTRY_BIG_MIN_MB: "${REGISTRY_BIG_MIN_MB:-50}"
       FORWARD_SSH_KEY: /data/keys/gateway
       FORWARD_SSH_USER: samcloud
       # Where the sshd container's host PUBLIC keys are readable from here
