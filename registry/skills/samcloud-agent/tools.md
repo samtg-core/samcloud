@@ -1,4 +1,4 @@
-<!-- SKILL_VERSION: 3.30.0 -->
+<!-- SKILL_VERSION: 3.31.0 -->
 # tools — the API, the write tool, the helpers, the machines
 
 ## The API
@@ -187,6 +187,8 @@ ssh samcloud "<device> -- <command>"              run a command on a device as y
 GET /devices · GET /devices/{id}/guide            inventory and per-machine instructions
 GET /services · GET /services/{id}/guide          what runs where, how to operate it
 GET /routes                                       public subdomains → device:port
+PATCH /routes/{subdomain} {"retry_seconds": 3}    keep trying an upstream that refuses connections
+                                                  under a burst (0–10, 0 is off; service manager)
 GET /resources · POST /resources/{id}/leases      GPUs and other compute: register, lease
                                                   Shared and exclusive grants have no expiry by
                                                   default. Release after confirmed worker exit.

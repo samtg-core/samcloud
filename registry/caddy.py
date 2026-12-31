@@ -9,7 +9,6 @@ Each environment (staging, production) runs its own Caddy process with its own c
 """
 
 import os
-import re
 import subprocess
 import urllib.request
 import urllib.error
@@ -80,16 +79,22 @@ def generate_block(subdomain: str, domain: str, target: str, extra: dict = None)
     tls_snippet = _tls_snippet_name()
     if tls_snippet and not by_port(domain):
         lines.append(f"    import {tls_snippet}")
-    lines.append(f"    reverse_proxy {target}")
-    if extra:
-        if extra.get("websocket"):
-            pass
-        if extra.get("tls_skip_verify"):
-            lines[-1] = f"    reverse_proxy {target} {{"
-            lines.append("        transport http {")
-            lines.append("            tls_insecure_skip_verify")
-            lines.append("        }")
-            lines.append("    }")
+    options = []
+    extra = extra or {}
+    if extra.get("retry_seconds"):
+        # Only a connection the upstream refused is tried again for any method: it
+        # never carried the request. Once a request is sent, Caddy retries GET alone.
+        # Needs a current Caddy: 2.10.2 drops a write's body on the second try.
+        options += [f"        lb_try_duration {int(extra['retry_seconds'])}s",
+                    "        lb_try_interval 100ms"]
+    if extra.get("tls_skip_verify"):
+        options += ["        transport http {",
+                    "            tls_insecure_skip_verify",
+                    "        }"]
+    if options:
+        lines += [f"    reverse_proxy {target} {{", *options, "    }"]
+    else:
+        lines.append(f"    reverse_proxy {target}")
     lines.append("}")
     return "\n".join(lines)
 
@@ -169,6 +174,59 @@ def reload_caddy() -> tuple[bool, str]:
     return False, f"Both methods failed. API: {api_msg} | CLI: {cli_msg}"
 
 
+def _block_span(text: str, fqdn: str) -> tuple[int, int] | None:
+    """Where a registry-managed block starts (its marker line) and ends (after its
+    closing brace), or None. Braces are counted, so a block may hold nested ones."""
+    marker = f"# {fqdn} (registry-managed)"
+    start, depth, opened, pos = None, 0, False, 0
+    for line in text.splitlines(keepends=True):
+        begin, pos = pos, pos + len(line)
+        if start is None:
+            if line.strip() == marker:
+                start = begin
+            continue
+        if not opened and not line.rstrip().endswith("{"):
+            return None                       # the marker has no block of its own
+        opened = True
+        depth += line.count("{") - line.count("}")
+        if depth <= 0:
+            return start, pos
+    return None
+
+
+def _swap(current: str, new_config: str) -> tuple[bool, str]:
+    """Write a new Caddyfile and reload. The previous file is kept beside it, and
+    comes back if the reload fails."""
+    caddyfile = _caddyfile()
+    caddyfile.with_suffix(".bak.registry").write_text(current)
+    caddyfile.write_text(new_config)
+    success, msg = reload_caddy()
+    if not success:
+        caddyfile.write_text(current)
+        return False, f"Reload failed, rolled back: {msg}"
+    return True, msg
+
+
+def replace_route(subdomain: str, domain: str, target: str, extra: dict = None) -> tuple[bool, str]:
+    """Rewrite a live route's block where it stands, and reload once. Every other
+    line of the Caddyfile stays as it is. Rolls back on failure."""
+    caddyfile = _caddyfile()
+    current = caddyfile.read_text() if caddyfile.exists() else ""
+    fqdn = f"{subdomain}.{domain}"
+    span = _block_span(current, fqdn)
+    if span is None:
+        return False, f"Route {fqdn} not found in Caddyfile"
+    block = f"# {fqdn} (registry-managed)\n" + generate_block(subdomain, domain, target, extra) + "\n"
+    new_config = current[:span[0]] + block + current[span[1]:]
+    if new_config == current:
+        return True, f"Route {fqdn} already set"
+    success, msg = _swap(current, new_config)
+    if not success:
+        return False, msg
+    audit("system:caddy", "route.replace", fqdn, {"target": target, "extra": extra})
+    return True, f"Route {fqdn} → {target} updated and active"
+
+
 def append_route(subdomain: str, domain: str, target: str, extra: dict = None) -> tuple[bool, str]:
     """Append a new route to the Caddyfile and reload.
 
@@ -214,10 +272,9 @@ def remove_route(subdomain: str, domain: str) -> tuple[bool, str]:
     backup.write_text(current)
 
     fqdn = f"{subdomain}.{domain}"
-    # Match: comment line, then the site block (address may be fqdn or http://fqdn:port)
-    # A route under a bare address is served on its port instead (by_port).
-    pattern = rf'\n*# {re.escape(fqdn)} \(registry-managed\)\n(?:\S*{re.escape(fqdn)}\S*|http://:\d+) \{{[^}}]*\}}\n?'
-    new_config = re.sub(pattern, '\n', current)
+    span = _block_span(current, fqdn)
+    new_config = current if span is None else (
+        current[:span[0]].rstrip("\n") + "\n\n" + current[span[1]:].lstrip("\n")).rstrip("\n") + "\n"
 
     if new_config == current:
         if by_port(domain):
