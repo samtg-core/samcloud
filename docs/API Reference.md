@@ -490,6 +490,7 @@ curl -s "${H[@]}" "$PLANE/ports/check/18003"
 |---|---|---|---|
 | GET | `/api/v1/routes` | scoped | Routes for services in your scope, plus routes with no service (admin: all) |
 | POST | `/api/v1/routes` | manager of the service's device | Record a route; doesn't activate it. A route with no service is the admin's |
+| PATCH | `/api/v1/routes/{subdomain}` | service manager | Set `retry_seconds` (0–10): keep trying an upstream that refuses a connection. `?domain=` defaults to the service domain. A route with no service is the admin's |
 | POST | `/api/v1/routes/{subdomain}/activate` | service manager | Activate one route: start the forward, push the Caddy block, add the DNS record. `?domain=` defaults to the service domain. A route with no service is the admin's |
 | POST | `/api/v1/routes/activate-all` | admin | Re-activate every route (forwards and Caddy, no DNS); cold-start recovery |
 
@@ -521,6 +522,19 @@ curl -s -X POST "${H[@]}" "$PLANE/routes" -H "Content-Type: application/json" \
 ```
 
 `409` if the route exists (same subdomain and domain).
+
+### PATCH /api/v1/routes/{subdomain}
+
+```bash
+curl -s -X PATCH "${H[@]}" "$PLANE/routes/myapp?domain=example.org" -H "Content-Type: application/json" \
+  -d '{"retry_seconds": 3}'
+```
+
+```json
+{"status": "updated", "route": "myapp.example.org", "retry_seconds": 3, "caddy": "Route myapp.example.org → sshd:18011 updated and active"}
+```
+
+The live block is rewritten where it stands, and the setting is kept in the route's `caddy_extra`, so activating the route again brings it back. `0` turns it off. `404` if the route isn't in the registry; `422` outside 0–10; `409` if the route isn't live in the Caddyfile or Caddy refuses the change, and then nothing changes. [Services and Routes](Services%20and%20Routes.md) says when to use it.
 
 ### POST /api/v1/routes/{subdomain}/activate
 

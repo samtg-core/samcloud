@@ -875,6 +875,12 @@ class RouteCreate(StrictModel):
     service_id: Optional[str] = None
 
 
+class RouteUpdate(StrictModel):
+    # Seconds to keep trying a refused upstream connection; 0 turns it off.
+    # Bounded, so a service that is down still answers 502 soon.
+    retry_seconds: int = Field(ge=0, le=10)
+
+
 # Canonical priorities (a review of the v2 skills): the field
 # was lenient, so "med"/"hi" variants accumulated as unfilterable stored values.
 # Normalize the known aliases, reject the unknown — loudly, not silently.
@@ -2954,6 +2960,38 @@ def create_route(req: RouteCreate, auth: AuthContext = Depends(get_auth)):
     return {"status": "created", "route": f"{req.subdomain}.{req.domain}", "target": req.target}
 
 
+def _route_extra(route: dict) -> dict:
+    return json.loads(route.get("caddy_extra") or "{}")
+
+
+@app.patch("/api/v1/routes/{subdomain}")
+def update_route(subdomain: str, req: RouteUpdate, domain: Optional[str] = None,
+                 auth: AuthContext = Depends(get_auth)):
+    """Set how a route treats an upstream that refuses a connection. The live block
+    is rewritten where it stands; the record changes only if Caddy accepts it."""
+    domain = domain or _service_domain()
+    route = db.query_one("SELECT * FROM routes WHERE subdomain = ? AND lower(domain) = lower(?)",
+                         (subdomain, domain))
+    if not route:
+        raise HTTPException(404, f"Route {subdomain}.{domain} not found in registry")
+    if route.get("service_id"):
+        _require_service_manager(auth, route["service_id"])
+    elif not auth.is_admin():
+        raise HTTPException(403, "Only an administrator can change a route with no service")
+    extra = _route_extra(route)
+    extra.pop("retry_seconds", None)
+    if req.retry_seconds:
+        extra["retry_seconds"] = req.retry_seconds
+    success, msg = caddy.replace_route(route["subdomain"], route["domain"], route["target"], extra)
+    if not success:
+        raise HTTPException(409, f"Route not changed: {msg}")
+    db.execute("UPDATE routes SET caddy_extra = ? WHERE id = ?",
+               (json.dumps(extra) if extra else None, route["id"]))
+    db.audit(auth.identity(), "route.updated", f"{route['subdomain']}.{route['domain']}", extra)
+    return {"status": "updated", "route": f"{route['subdomain']}.{route['domain']}",
+            "retry_seconds": req.retry_seconds, "caddy": msg}
+
+
 @app.post("/api/v1/routes/{subdomain}/activate")
 def activate_route(subdomain: str, domain: Optional[str] = None, auth: AuthContext = Depends(get_auth)):
     """Activate a route: set up port forward + Caddy route + DNS. Requires admin or service scope."""
@@ -2987,7 +3025,7 @@ def activate_route(subdomain: str, domain: Optional[str] = None, auth: AuthConte
 
     # Push Caddy route
     try:
-        success, msg = caddy.append_route(subdomain, domain, route["target"])
+        success, msg = caddy.append_route(subdomain, domain, route["target"], _route_extra(route))
         result["caddy"] = {"success": success, "message": msg}
     except Exception as e:
         result["caddy"] = {"success": False, "message": str(e)}
@@ -3023,7 +3061,7 @@ def activate_all_routes(auth: AuthContext = Depends(require_admin)):
 
         # Caddy
         try:
-            ok, msg = caddy.append_route(subdomain, domain, route["target"])
+            ok, msg = caddy.append_route(subdomain, domain, route["target"], _route_extra(route))
             entry["caddy"] = {"success": ok, "message": msg}
         except Exception as e:
             entry["caddy"] = {"success": False, "message": str(e)}
@@ -9866,6 +9904,7 @@ def api_index():
             },
             "routes": {
                 "list": {"method": "GET", "path": "/api/v1/routes"},
+                "update": {"method": "PATCH", "path": "/api/v1/routes/{subdomain}", "auth": "service manager", "description": "{retry_seconds: 0-10} — keep trying an upstream that refuses a connection, for that long; 0 turns it off. For an upstream that drops connections under a burst"},
                 "activate": {"method": "POST", "path": "/api/v1/routes/{subdomain}/activate", "auth": "service manager", "description": "A route with no service is the admin's"},
                 "activate_all": {"method": "POST", "path": "/api/v1/routes/activate-all", "auth": "admin", "description": "Re-bind every forward and push every route to Caddy"},
             },

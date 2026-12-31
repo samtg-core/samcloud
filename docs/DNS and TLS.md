@@ -141,11 +141,11 @@ Routes under an IP address are served plain HTTP on their own port, with no cert
 The live Caddyfile is on the shared `registry-data` volume: `/registry-data/Caddyfile` as Caddy sees it, `/data/Caddyfile` as the registry sees it.
 
 - **First boot only:** `deploy/caddy-entrypoint.sh` writes it when the file is absent. It holds the global options, the `(samcloud-tls)` snippet when Namecheap credentials are set, the console and API block for `CONSOLE_DOMAIN` (`/api/v1/*` to `registry:7777` with streaming flushed, everything else to `console:3000`), and a RustDesk block when `RUSTDESK_DOMAIN` is set.
-- **After that:** the registry appends one block per activated route, marked `# <fqdn> (registry-managed)`, and every block imports the `samcloud-tls` snippet when it exists, or certificates never issue. It removes the block when the service is deleted.
+- **After that:** the registry appends one block per activated route, marked `# <fqdn> (registry-managed)`, and every block imports the `samcloud-tls` snippet when it exists, or certificates never issue. `PATCH /routes/{subdomain}` rewrites a block where it stands, and deleting the service removes it; the other blocks stay as they are.
 - **Reload:** the registry posts the whole file to Caddy's admin API on `caddy:2019`, which is internal to the compose network. If that fails it tries the `caddy` CLI, which the registry image does not have, so in compose the admin API is what reloads. A failed reload restores the previous file. A copy of the file before each change is kept beside it as `Caddyfile.bak.registry`.
 - **Later edits to settings** (`CONSOLE_DOMAIN`, `ACME_*`, `RUSTDESK_DOMAIN`, the Namecheap credentials) take effect only when the file is removed, so the entrypoint writes it again, or edited by hand.
 
-You don't edit the registry-managed blocks by hand. To read the file and check it:
+You don't edit the registry-managed blocks by hand: the registry rewrites a block from its own record, so a hand edit is lost. To read the file and check it:
 
 ```bash
 cd deploy
