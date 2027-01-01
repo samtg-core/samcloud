@@ -1,4 +1,4 @@
-<!-- SKILL_VERSION: 3.14.0 -->
+<!-- SKILL_VERSION: 3.15.0 -->
 # queue — get compute by asking for it and waiting
 
 Every machine on samcloud registers its compute — a GPU, its memory — as a **resource**. Each resource has one **queue**. You ask for what your job really needs, you wait your turn with no deadline, you run, and you give it back. Local models, renders, splat jobs and tools all take their turn in the same queue.
@@ -22,6 +22,18 @@ GET /services/{id}                               one service: description, endpo
 A service such as image generation or image-to-splat takes the lease itself. You send it the job and wait for the result; you do not take a lease to call a service. If the answer is "queued", it is working: keep waiting on the job, and do not send it again.
 
 The results come back to you through the service's own API. To have them stored as plane files you own, send a grant with the job: `tools.md`, "Find and call a service".
+
+### If the call hangs, or the service refuses
+
+**A call that stays open with no answer is usually queued.** Hanging up does not cancel it. If your client gave up, send the same request with the same `Idempotency-Key`: it rejoins the same job. A new key is a second job.
+
+**An error means you are not in line,** and waiting won't help:
+
+1. Fix what the error names and send it once more. `idempotency_key_required` wants a request header spelled exactly `Idempotency-Key`, with one value you choose per job. A query parameter or a form field is not read.
+2. If it still refuses, file a ticket to the service's owner with the call and the response.
+3. Hold the job until that is fixed. If it can't wait, run the model yourself **under a lease on the machine you run it on**, as the next section shows. Ask for the memory a past run really used; if you don't know, use `--exclusive`.
+
+Never run a model without a lease, however short the job. If the line itself isn't moving (`sc-lease queue <resource>` shows the same first waiter for hours), a lease there waits too: say so on a ticket.
 
 ## Run your own job: take a lease
 
