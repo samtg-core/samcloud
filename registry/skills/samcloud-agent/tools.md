@@ -1,4 +1,4 @@
-<!-- SKILL_VERSION: 3.30.0 -->
+<!-- SKILL_VERSION: 3.31.0 -->
 # tools — the API, the write tool, the helpers, the machines
 
 ## The API
@@ -393,7 +393,7 @@ curl -s -H @"$HOME/.samcloud/token.hdr" -H 'Content-Type: application/json' \
 - When a service takes compute for its callers, `queue.md` has what it owes the queue.
 
 **A registered service acts as itself for its own compute and as its caller for everything else.**
-- **Compute:** it leases with its own service token, on the device it runs on (`POST /resources/{id}/leases`). The lease names the service as its holder. It can't lease another device's compute, or lease as another service.
+- **Compute:** it leases with its own service token, on the device it runs on (`POST /resources/{id}/leases`). The lease names the service as its holder. It can't lease as another service, or lease another device's compute unless that resource names it: the device's manager sends `PATCH /resources/{id} {"lease_services": ["<service id>"]}`. Use that when two devices share one card; never register the card twice.
 - **Through compute-jobs:** set `"service": "<service id>"` in the service's compute-jobs config, beside `expected_principal`, and use a compute-jobs with the service-actor fix (`samtg-projects/compute-jobs` PR #4). Without `service`, compute-jobs saves its intent with no service, the plane names the service as holder, and compute-jobs refuses its own lease and can't release it (`service attribution does not match saved intent`). Release such an orphan with `DELETE /leases/{id}` and the service token.
 - **No reach of its own into the plane's content:** it posts no comments and links nothing.
 - **Reads for a caller:** the caller's bearer, checked with `GET /auth/verify`, used during that request and never stored.
