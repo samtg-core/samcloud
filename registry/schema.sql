@@ -444,6 +444,14 @@ CREATE TABLE IF NOT EXISTS resources (
     updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Services on another device that may read and lease a resource: one card can
+-- serve two devices on one machine. Set by the manager of the resource's device.
+CREATE TABLE IF NOT EXISTS resource_lease_services (
+    resource_id     TEXT NOT NULL,
+    service_id      TEXT NOT NULL,
+    PRIMARY KEY (resource_id, service_id)
+);
+
 -- ===== Leases =====
 -- Resource allocation: request/grant/release
 CREATE TABLE IF NOT EXISTS leases (

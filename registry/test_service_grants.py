@@ -66,6 +66,70 @@ class TestServiceLeasesItsOwnDevice:
         assert other.get('/api/v1/resources/box/gpu').status_code == 404
 
 
+class TestAResourceNamesAServiceElsewhere:
+    """One machine, two devices, one card: `lease_services` on the card's record."""
+
+    def _name(self, c, *services):
+        return c.patch('/api/v1/resources/far/gpu', json={'lease_services': list(services)})
+
+    def test_the_named_service_leases_renews_and_releases_as_itself(self, client):
+        _, _, svc, svc2 = _setup(client)
+        r = self._name(client, 'box/render')
+        assert r.status_code == 200 and r.json()['lease_services'] == ['box/render']
+        assert svc.get('/api/v1/resources/far/gpu').status_code == 200
+        assert {'box/gpu', 'far/gpu'} <= {x['id'] for x in svc.get('/api/v1/resources').json()}
+        r = svc.post('/api/v1/resources/far/gpu/leases', json={'memory_mb': 100, 'ttl_seconds': 60})
+        assert r.status_code == 200, r.text
+        lid = r.json()['lease_id']
+        lease = svc.get(f'/api/v1/leases/{lid}').json()
+        assert lease['agent_id'] == lease['service_id'] == 'box/render'
+        assert lid in [x['id'] for x in svc.get('/api/v1/leases').json()]
+        assert svc.post(f'/api/v1/leases/{lid}/renew', json={'ttl_seconds': 120}).status_code == 200
+        assert svc.delete(f'/api/v1/leases/{lid}').status_code == 200
+        # Naming one service names no other, and lets it lease only as itself.
+        assert svc2.post('/api/v1/resources/far/gpu/leases', json={'memory_mb': 1}).status_code == 404
+        assert svc.post('/api/v1/resources/far/gpu/leases',
+                        json={'memory_mb': 1, 'service_id': 'box/other'}).status_code == 403
+
+    def test_it_gets_the_lease_and_nothing_else_on_that_device(self, client):
+        _, _, svc, _ = _setup(client)
+        assert client.post('/api/v1/resources', json={
+            'device_id': 'far', 'name': 'gpu2', 'type': 'gpu', 'provider': 'metal',
+            'specs': {'unified_memory_mb': 1000}}).status_code == 200
+        self._name(client, 'box/render')
+        assert svc.get('/api/v1/resources/far/gpu2').status_code == 404
+        assert svc.get('/api/v1/devices/far').status_code in (403, 404)
+        assert self._name(svc, 'box/render', 'box/other').status_code == 403
+        assert svc.post('/api/v1/resources/far/gpu/stats', json={'compute_pct': 1}).status_code == 403
+
+    def test_who_names_it_and_what_is_refused(self, client):
+        caller, other, svc, _ = _setup(client)
+        assert self._name(caller, 'box/render').status_code == 404   # cannot see far
+        assert self._name(svc, 'box/render').status_code == 404      # nor name itself
+        assert self._name(other, 'box/render').status_code == 200    # edits far's group
+        assert self._name(other, 'box/nope').status_code == 422
+        assert client.get('/api/v1/resources/far/gpu').json()['lease_services'] == ['box/render']
+        # Another PATCH leaves the list alone.
+        client.patch('/api/v1/resources/far/gpu', json={'model': 'x'})
+        assert svc.get('/api/v1/resources/far/gpu').status_code == 200
+
+    def test_taken_off_the_list_it_still_hands_back_what_it_holds(self, client):
+        _, _, svc, _ = _setup(client)
+        self._name(client, 'box/render')
+        lid = svc.post('/api/v1/resources/far/gpu/leases',
+                       json={'memory_mb': 1, 'ttl_seconds': 60}).json()['lease_id']
+        assert self._name(client).json()['lease_services'] == []
+        assert svc.post('/api/v1/resources/far/gpu/leases', json={'memory_mb': 1}).status_code == 404
+        assert svc.post(f'/api/v1/leases/{lid}/renew', json={'ttl_seconds': 120}).status_code == 200
+        assert svc.delete(f'/api/v1/leases/{lid}').status_code == 200
+
+    def test_deleting_the_service_takes_it_off(self, client):
+        _setup(client)
+        self._name(client, 'box/render', 'box/other')
+        assert client.delete('/api/v1/services/box/render').status_code == 200
+        assert client.get('/api/v1/resources/far/gpu').json()['lease_services'] == ['box/other']
+
+
 class TestCallerGrants:
     def test_the_service_uploads_on_the_grant_and_the_file_is_the_callers(self, client):
         caller, other, svc, _ = _setup(client)

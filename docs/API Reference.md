@@ -779,7 +779,7 @@ A card is unread when its latest activity is newer than when you last read it, o
 | GET | `/api/v1/resources/{resource_id}` | scoped | Detail with active and queued leases, the queue in grant order, `expiry_policy` and unsettled holders |
 | POST | `/api/v1/resources` | manager | Register a resource on a device: `{name, device_id, type, provider, model?, allocation_mode, specs?}` |
 | POST | `/api/v1/resources/{resource_id}/stats` | manager | Push live utilisation (every 15 s is the recommended rate) |
-| PATCH | `/api/v1/resources/{resource_id}` | manager | `status`, `specs`, `model`, `expiry_policy` (`free` or `hold`) |
+| PATCH | `/api/v1/resources/{resource_id}` | manager | `status`, `specs`, `model`, `expiry_policy` (`free` or `hold`), `lease_services` (services on other devices that may lease it) |
 | DELETE | `/api/v1/resources/{resource_id}` | admin or its owner | Delete |
 | POST | `/api/v1/resources/{resource_id}/leases` | scoped | Request capacity. `endpoints.leases.request.timing_version` in the index and `timing_version` on new receipts are `1`. Shared and exclusive leases last until release by default. Opt into a heartbeat with `ttl_seconds` or a deadline from grant with `max_total_s`, or set both. Queue with `wait: true` or `wait_s` |
 | GET | `/api/v1/leases` | scoped | Leases on your resources (no bearer: empty). `?resource_id`, `?service_id`, `?status` |

@@ -470,6 +470,21 @@ def _service_own_device(auth: Optional[AuthContext]) -> Optional[str]:
     return None
 
 
+def _named_resource_ids(auth: Optional[AuthContext]) -> set:
+    """The resources on other devices that name this service token's service in
+    their `lease_services`. Empty for every other bearer."""
+    if not _service_own_device(auth):
+        return set()
+    return {r["resource_id"] for r in db.query(
+        "SELECT resource_id FROM resource_lease_services WHERE service_id = ?", (auth.owner_id,))}
+
+
+def _lease_services(resource_id: str) -> list[str]:
+    return [r["service_id"] for r in db.query(
+        "SELECT service_id FROM resource_lease_services WHERE resource_id = ? ORDER BY service_id",
+        (resource_id,))]
+
+
 def _require_visible_resource(auth: AuthContext, resource_id: str, manage: bool = False) -> dict:
     """The resource row, hidden (404) when its device is outside the caller's
     scope; with `manage`, 403 for a reader who is not the device's manager.
@@ -479,7 +494,8 @@ def _require_visible_resource(auth: AuthContext, resource_id: str, manage: bool 
         raise HTTPException(404, f"Resource {resource_id} not found")
     visible = _visible_device_ids(auth)
     if (visible is not None and res.get("device_id") not in visible
-            and res.get("device_id") != _service_own_device(auth)):
+            and res.get("device_id") != _service_own_device(auth)
+            and resource_id not in _named_resource_ids(auth)):
         raise HTTPException(404, f"Resource {resource_id} not found")
     if manage and not auth.can_manage_device(res.get("device_id") or ""):
         raise HTTPException(403, f"You can read {resource_id} but not manage its device")
@@ -498,8 +514,9 @@ def _visible_resource_ids(auth: Optional[AuthContext]):
     own = _service_own_device(auth)
     if own:
         visible_devices = set(visible_devices) | {own}
+    named = _named_resource_ids(auth)
     return {r["id"] for r in db.query("SELECT id, device_id FROM resources")
-            if r["device_id"] in visible_devices}
+            if r["device_id"] in visible_devices or r["id"] in named}
 
 
 def _get_group_role(auth: AuthContext, group_id: str) -> str:
@@ -1070,6 +1087,7 @@ class ResourceUpdate(StrictModel):
     specs: Optional[dict] = None
     model: Optional[str] = None
     expiry_policy: Optional[str] = None      # free (default) | hold — what an expired holder does to the ledger (task 868)
+    lease_services: Optional[list[str]] = None  # services on other devices that may lease this; replaces the list
 
 
 class LeaseRequest(StrictModel):
@@ -2005,6 +2023,8 @@ def delete_device(device_id: str, auth: AuthContext = Depends(get_auth)):
                      (f"{device_id}/%", f"{device_id}/%"))
         # group_services → services
         conn.execute("DELETE FROM group_services WHERE service_id LIKE ?", (f"{device_id}/%",))
+        conn.execute("DELETE FROM resource_lease_services WHERE service_id LIKE ? OR resource_id LIKE ?",
+                     (f"{device_id}/%", f"{device_id}/%"))
         # routes → services
         conn.execute("DELETE FROM routes WHERE service_id LIKE ?", (f"{device_id}/%",))
         # ticket_comments + thread_claims → tickets
@@ -2667,6 +2687,7 @@ def delete_service(service_id: str, auth: AuthContext = Depends(get_auth)):
         conn.execute("DELETE FROM ports WHERE owner_id = ?", (service_id,))
         conn.execute("DELETE FROM tokens WHERE owner_id = ?", (service_id,))
         conn.execute("DELETE FROM group_services WHERE service_id = ?", (service_id,))
+        conn.execute("DELETE FROM resource_lease_services WHERE service_id = ?", (service_id,))
         conn.execute("DELETE FROM services WHERE id = ?", (service_id,))
 
     if svc.get("slice_port"):
@@ -9913,11 +9934,11 @@ def api_index():
                 "get": {"method": "GET", "path": "/api/v1/resources/{id}", "description": "Full detail + active and queued leases, the queue in grant order, expiry_policy, and unsettled: expired holders a hold resource still charges until their holder or an admin settles them"},
                 "register": {"method": "POST", "path": "/api/v1/resources", "auth": "scoped"},
                 "stats": {"method": "POST", "path": "/api/v1/resources/{id}/stats", "auth": "scoped", "description": "Push live utilisation (15s recommended). Needs to MANAGE the resource's device: 404 when the device is outside your scope, 403 when you can read it but not manage it"},
-                "update": {"method": "PATCH", "path": "/api/v1/resources/{id}", "auth": "scoped", "description": "Needs to MANAGE the resource's device: 404 when the device is outside your scope, 403 when you can read it but not manage it expiry_policy: free (default: an expired holder stops charging at once) or hold (it charges until its holder or an admin settles it with DELETE /leases/{id}; task 868)."},
+                "update": {"method": "PATCH", "path": "/api/v1/resources/{id}", "auth": "scoped", "description": "Needs to MANAGE the resource's device: 404 when the device is outside your scope, 403 when you can read it but not manage it expiry_policy: free (default: an expired holder stops charging at once) or hold (it charges until its holder or an admin settles it with DELETE /leases/{id}; task 868). lease_services: the services on other devices that may read and lease this resource as themselves; the list you send replaces the old one."},
                 "delete": {"method": "DELETE", "path": "/api/v1/resources/{id}", "auth": "scoped"},
             },
             "leases": {
-                "request": {"method": "POST", "path": "/api/v1/resources/{id}/leases", "timing_version": 1, "auth": "scoped", "description": "The resource's device must be in your scope (device:<id>, or a group that holds it). Outside scope is 404, not 403: the resource does not exist from there. A service token sees the resources of its own service's device and leases them as that service (service_id defaults to it; another is 403). Request lease — 200 granted, 200 queued (status: queued, queue_position, wait_until), 409 refused. wait_s joins the queue instead of taking a 409 (held, exclusive-over-active, queue_ahead) and is how long you will wait; a shared request over the bytes queues without it, without a wait deadline. Shared and exclusive grants have no expiry unless requested. ttl_seconds (alias duration_s) sets a renewable heartbeat, max_total_s sets a deadline from grant, both apply the earlier limit. Release explicitly after cleanup. wait: true with no wait_s joins with no deadline (wait_until null): the row leaves the queue by promotion or by its own DELETE, never by the clock, and renew on it changes nothing. The queue is promoted in order (priority, then arrival) inside the transaction that frees the bytes; strict head of line, so a newcomer that would fit does not pass a waiter that does not (409 queue_ahead without wait_s). A request larger than the resource is 409 exceeds_capacity, never queued. memory_mb is optional/null or a strict non-negative integer; true, string numbers (such as \"100\"), fractions (such as 1.5) and negative values are 422. The optional model names the exact offering or lane alias in lease readbacks and events. An unregistered service_id is 422 (omit it to lease as yourself). Other 409 detail.code values: invalid_existing_allocation (malformed active memory claim), invalid_resource_capacity (malformed declared capacity). A resource whose allocation_mode is exclusive grants an exclusive lease whether or not you ask for one, and at most one at a time"},
+                "request": {"method": "POST", "path": "/api/v1/resources/{id}/leases", "timing_version": 1, "auth": "scoped", "description": "The resource's device must be in your scope (device:<id>, or a group that holds it). Outside scope is 404, not 403: the resource does not exist from there. A service token sees the resources of its own service's device and leases them as that service (service_id defaults to it; another is 403), and likewise a resource whose lease_services names it. Request lease — 200 granted, 200 queued (status: queued, queue_position, wait_until), 409 refused. wait_s joins the queue instead of taking a 409 (held, exclusive-over-active, queue_ahead) and is how long you will wait; a shared request over the bytes queues without it, without a wait deadline. Shared and exclusive grants have no expiry unless requested. ttl_seconds (alias duration_s) sets a renewable heartbeat, max_total_s sets a deadline from grant, both apply the earlier limit. Release explicitly after cleanup. wait: true with no wait_s joins with no deadline (wait_until null): the row leaves the queue by promotion or by its own DELETE, never by the clock, and renew on it changes nothing. The queue is promoted in order (priority, then arrival) inside the transaction that frees the bytes; strict head of line, so a newcomer that would fit does not pass a waiter that does not (409 queue_ahead without wait_s). A request larger than the resource is 409 exceeds_capacity, never queued. memory_mb is optional/null or a strict non-negative integer; true, string numbers (such as \"100\"), fractions (such as 1.5) and negative values are 422. The optional model names the exact offering or lane alias in lease readbacks and events. An unregistered service_id is 422 (omit it to lease as yourself). Other 409 detail.code values: invalid_existing_allocation (malformed active memory claim), invalid_resource_capacity (malformed declared capacity). A resource whose allocation_mode is exclusive grants an exclusive lease whether or not you ask for one, and at most one at a time"},
                 "release": {"method": "DELETE", "path": "/api/v1/leases/{id}", "auth": "any", "description": "Holder or admin. Releasing commits together with the promotion of the waiters that now fit; the response names them (promoted) and each promotion publishes lease.granted with promoted:true. A queued request released by its requester leaves the queue as status cancelled On a hold resource the same call on an expired holder is the settlement (status: settled, event lease.settled) and the queue moves then. The release reaps first, inside its transaction: a waiter past its deadline is never resurrected by it."},
                 "get": {"method": "GET", "path": "/api/v1/leases/{id}", "auth": "scoped", "description": "One lease with its live queue_position while queued; hidden (404) outside the scope of its resource's device. status is one of active, queued, expired (expiry_reason ttl_expired: the holder stopped renewing, not proof its processes exited; wait_expired: a waiter ran out of wait), released (a holder gave it back), cancelled (a waiter left). Re-read after a lost reply: the row is the truth, and a repeated DELETE is idempotent"},
                 "wait": {"method": "GET", "path": "/api/v1/leases/{id}/wait?timeout_s=30", "auth": "scoped", "description": "Long-poll a queued lease: answers when it leaves the queue (active, expired, released) or after timeout_s (max 120) with the row as it is then and waiting:true. One request worker per waiter — for a few shell clients per host, not a fleet of pollers. The served helper `sc-lease acquire` wraps request + wait"},
@@ -12418,7 +12439,9 @@ def list_resources(device_id: str = None, type: str = None, provider: str = None
     visible = _visible_device_ids(auth) if auth is not None else set()
     if visible is not None:
         own = _service_own_device(auth)
-        resources = [r for r in resources if r["device_id"] in visible or r["device_id"] == own]
+        named = _named_resource_ids(auth)
+        resources = [r for r in resources
+                     if r["device_id"] in visible or r["device_id"] == own or r["id"] in named]
     result = [_normalise_resource(dict(r)) for r in resources]
 
     # Post-query filters
@@ -12640,6 +12663,7 @@ def get_resource(resource_id: str, auth: AuthContext = Depends(get_auth)):
         f"SELECT * FROM leases WHERE resource_id = ? AND {LEASE_UNSETTLED} ORDER BY expires_at",
         (resource_id,))) if res["expiry_policy"] == "hold" else []
     res["available_memory_mb"] = _get_available_memory(res)
+    res["lease_services"] = _lease_services(resource_id)
     return res
 
 
@@ -12707,6 +12731,11 @@ def update_resource(resource_id: str, req: ResourceUpdate, auth: AuthContext = D
         raise HTTPException(422, "expiry_policy is 'free' (an expired holder stops charging at once) "
                                  "or 'hold' (it charges until its holder or an admin settles it)")
 
+    if req.lease_services is not None:
+        for sid in req.lease_services:
+            if not db.query_one("SELECT 1 FROM services WHERE id = ?", (sid,)):
+                raise HTTPException(422, f"lease_services: no service {sid}")
+
     updates = {}
     if req.status is not None:
         updates["status"] = req.status
@@ -12723,7 +12752,17 @@ def update_resource(resource_id: str, req: ResourceUpdate, auth: AuthContext = D
         values = list(updates.values()) + [resource_id]
         db.execute(f"UPDATE resources SET {set_clause} WHERE id = ?", tuple(values))
 
-    return _normalise_resource(dict(db.query_one("SELECT * FROM resources WHERE id = ?", (resource_id,))))
+    if req.lease_services is not None:
+        named = sorted(set(req.lease_services))
+        with db.transaction() as conn:
+            conn.execute("DELETE FROM resource_lease_services WHERE resource_id = ?", (resource_id,))
+            conn.executemany("INSERT INTO resource_lease_services (resource_id, service_id) VALUES (?, ?)",
+                             [(resource_id, sid) for sid in named])
+        db.audit(auth.owner_id, "resource.lease_services", resource_id, {"lease_services": named})
+
+    out = _normalise_resource(dict(db.query_one("SELECT * FROM resources WHERE id = ?", (resource_id,))))
+    out["lease_services"] = _lease_services(resource_id)
+    return out
 
 
 @app.delete("/api/v1/resources/{resource_id:path}")
@@ -12737,6 +12776,7 @@ def delete_resource(resource_id: str, auth: AuthContext = Depends(get_auth)):
 
     with db.transaction() as conn:
         conn.execute("DELETE FROM leases WHERE resource_id = ?", (resource_id,))
+        conn.execute("DELETE FROM resource_lease_services WHERE resource_id = ?", (resource_id,))
         conn.execute("DELETE FROM resources WHERE id = ?", (resource_id,))
 
     db.audit(auth.owner_id, "resource.deleted", resource_id)

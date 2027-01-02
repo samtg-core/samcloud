@@ -32,6 +32,7 @@ The page lists what is registered; it has no controls. Registering, leasing and 
 | `allocation_mode` | `shared` (default) or `exclusive`. On an `exclusive` resource every lease is exclusive, whether or not it asked. |
 | `specs` | Static capacity as JSON. The leasable memory is the first of `vram_mb`, `gpu_memory_mb`, `unified_memory_mb` and `ram_mb` that is set. |
 | `expiry_policy` | `free` (default) or `hold`: what an expired holder does to the ledger ([Expiry](#expiry-free-or-hold)). |
+| `lease_services` | Services on other devices that may read and lease this resource, each as itself. Empty by default. For one card that two devices on one machine share: register it once and name the other device's service here. |
 | `status` | `online`, `offline`, `degraded`, `reserved` or `unknown`. Registering and pushing stats set `online`. |
 | `utilisation`, `last_stats` | The latest stats push, and when it arrived. |
 
@@ -58,8 +59,8 @@ A resource, and its leases, are visible when its device is visible to you ([Devi
 | Who | Can |
 |---|---|
 | Anyone who can see the device | read the resource and its queue, request a lease |
-| The device's manager: a token with `device:<id>`, an editor or owner of a group that holds the device, the admin | register a resource, push stats, change status, specs, model and expiry policy, roll a lease over |
-| A service token, for the resources of its own service's device | read them and lease them, as that service: `service_id` defaults to it, and naming another service is `403` |
+| The device's manager: a token with `device:<id>`, an editor or owner of a group that holds the device, the admin | register a resource, push stats, change status, specs, model, expiry policy and `lease_services`, roll a lease over |
+| A service token, for the resources of its own service's device and those whose `lease_services` names it | read them and lease them, as that service: `service_id` defaults to it, and naming another service is `403` |
 | The lease's holder, the admin | renew, release, settle |
 | The admin, the device's own token | delete the resource and its leases |
 
@@ -86,7 +87,7 @@ curl -s -H @"$H" -H 'Content-Type: application/json' -X PATCH "$API/resources/bo
   -d '{"expiry_policy": "hold"}'
 ```
 
-A stats push takes `memory_used_mb`, `memory_total_mb`, `compute_pct`, `temperature_c`, `power_draw_w` and `processes`, all optional. Registering the same id twice answers `409`. A `PATCH` takes `status`, `specs`, `model` and `expiry_policy`.
+A stats push takes `memory_used_mb`, `memory_total_mb`, `compute_pct`, `temperature_c`, `power_draw_w` and `processes`, all optional. Registering the same id twice answers `409`. A `PATCH` takes `status`, `specs`, `model`, `expiry_policy` and `lease_services`. The `lease_services` list you send replaces the old one; taking a service off it stops new leases, and the service can still renew and release one it holds.
 
 ### Find resources
 
